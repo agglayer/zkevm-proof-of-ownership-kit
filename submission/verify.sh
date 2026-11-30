@@ -222,7 +222,8 @@ case "${verify_status}" in
 *) die "the package does not verify — see above." ;;
 esac
 # verify-submission.sh checked the package (paths, file types, hashes): unpack it again here.
-case_id="$(tar -tzf "${work_dir}/submission.tgz" | head -n 1 | cut -d/ -f1)"
+# awk reads the whole listing: head would close the pipe early and tar would die of SIGPIPE (pipefail).
+case_id="$(tar -tzf "${work_dir}/submission.tgz" | awk -F/ 'NR == 1 { print $1 }')"
 mkdir "${work_dir}/pkg"
 tar -xzf "${work_dir}/submission.tgz" -C "${work_dir}/pkg" --no-same-owner
 case_dir="${work_dir}/pkg/${case_id}"
