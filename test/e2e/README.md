@@ -43,10 +43,14 @@
     `archive-manifest.json`): it must pick the latest run, write `recovery-verify.json` (the packaged
     `recovery.json` with deposit counts moved by 2 and the case hash) and an `anvil-state-<first 8 bytes of the case hash>.json` that loads
     back with the deposits and funds of `move.sh`. An incomplete latest run (no manifest) and a dump that
-    differs from its manifest are refused. Then, on an empty archive: `--no-previous-state --upload`
+    differs from its manifest are refused, and so are a run archived by aggkit (`info.tool`
+    `exit_certificate`) and a package whose `move.sh` impersonates a contract only on the archived state
+    (its senders differ from the package's). Then, on an empty archive: `--no-previous-state --upload`
     stores run 1 (state and `recovery-verify.json` under `metadata/`, manifest with the case), the next
     package with `--upload` loads it and stores run 2 (`previous_run` 1, deposit counts following);
-    `--no-previous-state` on a non-empty archive and an empty archive without it are refused.
+    `--no-previous-state` on a non-empty archive and an empty archive without it are refused. A run left
+    without manifest (an upload that died) stops the next `--upload`; `--skip-incomplete-runs` uses
+    run 2 and stores run 4.
 
 Negative cases: non-owner `execute` reverts; missing owner signature makes `list-impersonated.sh`
 fail; `sign-message.sh` rejects `--private-key`; a forged signature does not verify; `prepare-submission.sh`

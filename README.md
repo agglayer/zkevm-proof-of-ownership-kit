@@ -291,12 +291,15 @@ every signature and compares all of it with `manifest.json`.
 ### `submission/verify.sh <tgz>` (Polygon side)
 
 Runs `verify-submission.sh`, then applies the case on top of the recoveries already processed. It
-takes the run with the highest height in the archive (`STATE_URI`, default
-`gs://polygonlabs-zkevm-prod-let-archive/runs`, runs at `<STATE_URI>/<height>/`, the layout of
-aggkit's `exit_certificate` archive; `STATE_NETWORK_ID` adds a network folder in between) and its
+takes the run with the highest height in the kit's archive (`STATE_URI`, default
+`gs://polygonlabs-zkevm-prod-let-archive/kit-runs`, runs at `<STATE_URI>/<STATE_NETWORK_ID>/<height>/`,
+`STATE_NETWORK_ID` default `1`: the layout of aggkit's `exit_certificate` archive, but apart from its
+`runs/`, so that `--upload` never takes the height of a delta certificate; a run archived by aggkit is
+refused) and its
 Anvil state dump (`STATE_FILE`, default `metadata/anvil-state.json`, which the exit tool stores
 among its metadata files; checked against the run's `archive-manifest.json`). It re-runs the case on a
-fork that loads that state (`move.sh` must still give exactly `recovery.json`) and writes, to
+fork that loads that state (`move.sh` must still give exactly `recovery.json`, with the same senders,
+signers and EOA funding as the package) and writes, to
 `--out-dir` (default `verify-out/<case-id>`):
 
 - `recovery-verify.json` — `recovery.json` with the `deposit_count` of each output on that state,
@@ -304,12 +307,14 @@ fork that loads that state (`move.sh` must still give exactly `recovery.json`) a
 - `anvil-state-<id>.json` — the state after `move.sh`, for the next case once archived; `<id>` is
   the first 8 bytes of the case hash (16 hex chars).
 
-The very first submission has no previous state: with an empty archive, pass
-`--no-previous-state` (refused if the archive already has runs). `--upload` stores the result as
+The very first submission has no previous state: with an empty network folder, pass
+`--no-previous-state` (refused if it holds anything). `--upload` stores the result as
 the next run (`<latest height + 1>`, 1 for the first) in the same layout — `<STATE_FILE>.zst` and
 `recovery-verify.json.zst` next to it, then `archive-manifest.json` last (with `case_id`,
 `case_hash`, `previous_run`) — write-once: an existing run is never overwritten. Without
-`--upload` nothing is uploaded.
+`--upload` nothing is uploaded. An upload that dies half-way leaves a run without
+`archive-manifest.json`, which stops later runs; `--skip-incomplete-runs` steps over it (the
+latest complete run is used, the new one goes after the incomplete one).
 
 It needs `gcloud` (read access to the bucket; object create for `--upload`), `zstd`, `xxd`, `gzip`
 and `perl`. Exit codes as `verify-submission.sh`.

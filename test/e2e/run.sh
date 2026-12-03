@@ -815,7 +815,9 @@ step "10. submission/verify.sh: apply the package on the latest archived state"
 # A local archive with the layout of aggkit's exit_certificate one: <base>/<network>/<height>/
 # with archive-manifest.json and the state dump stored zstd-compressed. Run 1 is the plain fork,
 # run 2 (the latest) the fork after two more deposits, so the deposit counts move by 2.
-ARCHIVE="${WORKDIR}/archive"
+# STATE_URI is the base; the runs are under its network folder (1, verify.sh's default).
+ARCHIVE_BASE="${WORKDIR}/archive"
+ARCHIVE="${ARCHIVE_BASE}/1"
 start_test_fork() { # [env...]: a fork of the geth chain on ANVIL_PORT, in the background
     env "$@" L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" BLOCK_TIME=1 \
         FORK_LOG="${WORKDIR}/fork-archive.log" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
@@ -856,7 +858,7 @@ stop_test_fork
 vfy() { # <tgz> <out dir> [extra args]
     local f="$1" o="$2"
     shift 2
-    STATE_URI="${ARCHIVE}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" "$@" </dev/null
+    STATE_URI="${ARCHIVE_BASE}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" "$@" </dev/null
 }
 vfy "${PKG}" "${WORKDIR}/vfy" --allow-test-fork >"${WORKDIR}/vfy.out" 2>&1 \
     || { cat "${WORKDIR}/vfy.out" >&2; fail "verify.sh failed on a good package"; }
@@ -898,14 +900,53 @@ grep -q "^VERIFIED AND APPLIED ON THE LATEST STATE (height 3)" "${WORKDIR}/vfy-t
 jq -e --argjson d "$((D0 + 4))" '[.outputs[].deposit_count] == [$d, $d + 1]' "${WORKDIR}/vfy-tokens/recovery-verify.json" >/dev/null \
     || { cat "${WORKDIR}/vfy-tokens/recovery-verify.json" >&2; fail "unexpected deposit counts for the chained case"; }
 echo "  chained: the next case starts from the archived state (deposit counts $((D0 + 4)), $((D0 + 5)))"
+# Negative: a run archived by aggkit's exit_certificate tool (STATE_URI pointing at aggkit's archive):
+# the kit never reads nor uploads there.
+mkdir -p "${ARCHIVE}/0000000004"
+jq '.info = {tool: "exit_certificate", newLocalExitRoot: "0x00"}' "${ARCHIVE}/0000000003/archive-manifest.json" >"${ARCHIVE}/0000000004/archive-manifest.json"
+cp -r "${ARCHIVE}/0000000003/metadata" "${ARCHIVE}/0000000004/"
+expect_fail "verify.sh refuses aggkit's archive" vfy "${PKG}" "${WORKDIR}/vfy-neg" --allow-test-fork
+grep -q "archived by aggkit's exit_certificate tool" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the aggkit-archive message"; }
+rm -rf "${ARCHIVE}/0000000004"
+
+# Negative: a move.sh that branches on the state. On a fresh fork (the package) the owner makes the
+# vault bridge; on the archived state (more deposits) it impersonates the vault itself, a contract,
+# with the very same outputs. verify-submission.sh is happy; verify.sh must see the difference.
+CASE_SWITCH="${WORKDIR}/case-switch"
+cp -r "${CASE_DIR}" "${CASE_SWITCH}"
+rm "${CASE_SWITCH}/recovery.json"
+echo '[]' >"${CASE_SWITCH}/signatures.json"
+switch_call="$(cast calldata "bridgeAsset(uint32,address,uint256,address,bool,bytes)" 0 "${DEST}" 1000 0x0000000000000000000000000000000000000000 true 0x)"
+cat >"${CASE_SWITCH}/move.sh" <<SWITCH
+#!/bin/bash
+set -euo pipefail
+if [ "\$(cast call "${BRIDGE}" "depositCount()(uint32)" --rpc-url "\${RPC_URL}")" -gt "${D0}" ]; then
+    cast send --unlocked --from "${VAULT}" "${BRIDGE}" "${switch_call}" --value 1000 --json --rpc-url "\${RPC_URL}"
+else
+    cast send --unlocked --from "${OWNER}" "${VAULT}" "execute(address,uint256,bytes)" "${BRIDGE}" 1000 "${switch_call}" --json --rpc-url "\${RPC_URL}"
+fi
+SWITCH
+expect_fail "prepare-submission.sh writes recovery.json for the switching case" \
+    pkg "${CASE_SWITCH}" --allow-test-fork --output-dir "${WORKDIR}/out-switch"
+ADDRESS="${OWNER}" NONCE="${NONCE}" "${repo_root}/ownership-proof/sign-message.sh" "${CASE_SWITCH}/signatures.json" \
+    --keystore "${KS_DIR}/owner" --password pw >/dev/null
+pkg "${CASE_SWITCH}" --allow-test-fork --output-dir "${WORKDIR}/out-switch" >"${WORKDIR}/package-switch.out" \
+    || { cat "${WORKDIR}/package-switch.out" >&2; fail "packaging the switching case failed"; }
+PKG_SWITCH="$(ls "${WORKDIR}"/out-switch/case-switch-*.tgz)"
+expect_fail "verify.sh refuses a move.sh that impersonates a contract only on the latest state" \
+    vfy "${PKG_SWITCH}" "${WORKDIR}/vfy-switch" --allow-test-fork
+{ grep -q "FAIL contract_senders" "${WORKDIR}/neg.out" && grep -q "does not behave on the latest state as in the package" "${WORKDIR}/neg.out"; } \
+    || { cat "${WORKDIR}/neg.out" >&2; fail "expected the step-3 sender mismatch"; }
+echo "  a move.sh that changes its senders on the latest state is refused"
 # --no-previous-state and --upload: the first submission on an empty archive stores run 1, the
 # next one loads it and stores run 2.
-EMPTY="${WORKDIR}/archive-empty"
+EMPTY_BASE="${WORKDIR}/archive-empty"
+EMPTY="${EMPTY_BASE}/1"
 mkdir -p "${EMPTY}"
 vfy_up() { # <tgz> <out dir> [extra args]: verify.sh on the archive EMPTY, with --upload
     local f="$1" o="$2"
     shift 2
-    STATE_URI="${EMPTY}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" --upload "$@" </dev/null
+    STATE_URI="${EMPTY_BASE}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" --upload "$@" </dev/null
 }
 expect_fail "verify.sh refuses an empty archive without --no-previous-state" \
     vfy_up "${PKG}" "${WORKDIR}/vfy-up0" --allow-test-fork
@@ -934,6 +975,22 @@ jq -e '.info.previous_run == "1"' "${EMPTY}/0000000002/archive-manifest.json" >/
 zstd -q -d -c "${EMPTY}/0000000002/metadata/recovery-verify.json.zst" | jq -e --argjson d "$((D0 + 2))" '[.outputs[].deposit_count] == [$d, $d + 1]' >/dev/null \
     || fail "run 2: unexpected deposit counts"
 echo "  --upload: run 2 loads run 1 and is stored next to it"
+# An upload that died half-way: run 3 has objects but no archive-manifest.json. Later runs stop on
+# it; --skip-incomplete-runs uses run 2 and stores run 4.
+mkdir -p "${EMPTY}/0000000003/metadata"
+cp "${EMPTY}/0000000002/metadata/anvil-state.json.zst" "${EMPTY}/0000000003/metadata/"
+# (The contract-sender package: vault2 still holds its funds on run 2. Exit 3: manual review.)
+expect_fail "verify.sh stops on an incomplete run" vfy_up "${PKG_CTRL}" "${WORKDIR}/vfy-up3" --allow-test-fork
+grep -q "with --skip-incomplete-runs" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the --skip-incomplete-runs hint"; }
+set +e
+vfy_up "${PKG_CTRL}" "${WORKDIR}/vfy-up3" --skip-incomplete-runs --allow-test-fork >"${WORKDIR}/vfy-up3.out" 2>&1
+up3_rc=$?
+set -e
+[ "${up3_rc}" -eq 3 ] || { cat "${WORKDIR}/vfy-up3.out" >&2; fail "verify.sh --skip-incomplete-runs: expected exit 3, got ${up3_rc}"; }
+grep -q "^APPLIED ON THE LATEST STATE (height 2) — MANUAL REVIEW REQUIRED" "${WORKDIR}/vfy-up3.out" || { cat "${WORKDIR}/vfy-up3.out" >&2; fail "expected run 2 (run 3 skipped)"; }
+jq -e '.info.previous_run == "2"' "${EMPTY}/0000000004/archive-manifest.json" >/dev/null || fail "run 4 does not chain on run 2"
+[ ! -f "${EMPTY}/0000000003/archive-manifest.json" ] || fail "the incomplete run 3 must be left as it is"
+echo "  --skip-incomplete-runs: run 3 (incomplete) skipped, run 4 chains on run 2"
 
 # Negative: a file changed after packaging (hash mismatch), a manifest that lies about the
 # nonce (hashes fine), and a path-traversal entry.
