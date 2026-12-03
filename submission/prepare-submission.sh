@@ -188,6 +188,10 @@ else
         echo "  Some impersonated addresses are contracts: explain in the email how the EOAs that"
         echo "  signed control them (see submission/SUBMIT.md)."
     fi
+    if jq -e '(.eoa_funding // []) | length > 0' "${generated}/manifest.json" >/dev/null 2>&1; then
+        echo "  Some EOAs fed their own ETH or wrapped tokens into move.sh: explain in the email why, and"
+        echo "  that the outputs are paid for with the contracts' funds (the case goes to manual review)."
+    fi
     if [ -f "${case_dir}/etherscan-links.txt" ]; then
         echo "  Your etherscan-links.txt is inside the package."
     fi

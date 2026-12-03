@@ -83,7 +83,10 @@ plain and step-by-step.
   (per output, the contract that paid, by balance diff over the call traces and Transfer logs: the
   contract that lost that asset; with several, the first one up the bridge call's call chain;
   refused if none, or if a contract is credited more than it lost; then summed per contract);
-  refuses bridgeAsset to
+  lists EOAs whose ETH or wrapped-token balance went down in `move.sh` (`EOA_FUNDING_OUT` →
+  manifest `eoa_funding` → manual review); runs `validate-recovery.sh` on its result, so what aggkit
+  refuses as an exit (Transfer of 0, Message without data, placeholder destination, duplicate leaf)
+  is refused before signing; refuses bridgeAsset to
   a network other than 0 and of a token native to the chain (origin network = the bridge's `networkID()`); `BRIDGE_ADDRESS` is a test-only override), `validate-recovery.sh` (offline check of a case's `recovery.json`; its schema
   lives there), `list-impersonated.sh` (derives senders from receipts and verifies a case's
   `signatures.json`).
@@ -189,7 +192,9 @@ ADDRESS=0x... NONCE=<nonce> ./ownership-proof/sign-message.sh cases/<case-id>/si
   `cast code`, decided on the state before `move.sh`) separately instead of requiring a signature for
   them, and `verify-submission.sh` then ends with "MANUAL REVIEW REQUIRED" and exit code 3 instead of a
   plain `VERIFIED` (nothing automatic proves who controls a contract). That includes impersonating the
-  locked contract itself.
+  locked contract itself. The same goes for a non-empty `eoa_funding`: an EOA fed its own ETH or wrapped
+  tokens (already exited to it by the first certificate) into `move.sh`, and nothing automatic tells
+  whether the outputs credited to `origin_SC_funds` are paid with them (e.g. a swap on a pool).
 - **`recovery.json` is derived, never trusted.** It is generated from the `BridgeEvent`s of a fresh
   run of `move.sh`, and a submitted one must equal what a fresh run gives. Don't add a path that
   accepts hand-written outputs or a non-default `BRIDGE_ADDRESS` without `--allow-test-fork`.

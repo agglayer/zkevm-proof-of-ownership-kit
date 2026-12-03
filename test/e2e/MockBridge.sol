@@ -60,17 +60,18 @@ contract MockBridge {
     uint32 public constant networkID = 1;
     uint32 public depositCount;
 
+    // As the real bridge: wrappedTokenToTokenInfo(wrapped) -> (origin network, origin token).
     struct Origin {
         uint32 network;
         address token;
     }
 
-    mapping(address => Origin) public wrappedToOrigin;
+    mapping(address => Origin) public wrappedTokenToTokenInfo;
     mapping(bytes32 => address) internal originToWrapped;
 
     // Test setup: registers <wrapped> as the wrapped token of (<originNetwork>, <originAddress>).
     function setWrapped(uint32 originNetwork, address originAddress, address wrapped) external {
-        wrappedToOrigin[wrapped] = Origin(originNetwork, originAddress);
+        wrappedTokenToTokenInfo[wrapped] = Origin(originNetwork, originAddress);
         originToWrapped[keccak256(abi.encodePacked(originNetwork, originAddress))] = wrapped;
     }
 
@@ -88,7 +89,7 @@ contract MockBridge {
             require(msg.value == amount, "amount != value");
         } else {
             require(msg.value == 0, "no value with a token");
-            Origin memory o = wrappedToOrigin[token];
+            Origin memory o = wrappedTokenToTokenInfo[token];
             if (o.token != address(0)) {
                 MockERC20(token).burn(msg.sender, amount);
                 (originNetwork, originAddress) = (o.network, o.token);

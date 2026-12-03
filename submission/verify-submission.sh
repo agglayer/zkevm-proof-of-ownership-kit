@@ -15,7 +15,9 @@
 #   The fork is stopped at the end. Exit code 0 = verified, 1 = not, 3 = every automatic check
 #   passed but MANUAL REVIEW IS REQUIRED: some contract sent transactions (it cannot sign, so
 #   nothing automatic proves who controls it: the controlling EOAs, which the submitter explains in
-#   the email, must be checked by hand).
+#   the email, must be checked by hand), or some EOA fed its own ETH or wrapped tokens into move.sh
+#   (already exited to it by the first certificate: the outputs credited to a contract may be paid
+#   for with them, e.g. a swap on a pool).
 #
 # NOTE: step 2 executes the packaged move.sh (a Bash script written by the submitter), but inside
 # a sandbox container that only reaches the fork (see recovery-tx/run.sh): no internet, nothing
@@ -184,13 +186,14 @@ normalize='{
     eoa_senders: ([.eoa_senders[] | ascii_downcase] | sort),
     contract_senders: ([.contract_senders[] | ascii_downcase] | sort),
     required_signers: ([.required_signers[] | ascii_downcase] | sort),
+    eoa_funding: ([(.eoa_funding // [])[] | .address |= ascii_downcase] | sort_by(.address)),
     balances: .balances
 }'
 claimed="$(jq -S "${normalize}" "${manifest}")" || die "manifest.json lacks fields the verifier needs."
 found="$(jq -S "${normalize}" "${generated}/manifest.json")"
 
 compare_failed=0
-for key in outputs balances nonce fork_block chain_id test_fork eoa_senders contract_senders required_signers; do
+for key in outputs balances nonce fork_block chain_id test_fork eoa_senders contract_senders required_signers eoa_funding; do
     c="$(jq -c --arg k "${key}" '.[$k]' <<<"${claimed}")"
     f="$(jq -c --arg k "${key}" '.[$k]' <<<"${found}")"
     if [ "${c}" = "${f}" ]; then
@@ -224,11 +227,18 @@ if jq -e '(.contract_senders | length) > 0' "${manifest}" >/dev/null; then
     echo "controlling EOAs in the email — check that explanation by hand):"
     jq -r '.contract_senders[]' "${manifest}" | sed 's/^/  /'
 fi
+if jq -e '(.eoa_funding // []) | length > 0' "${manifest}" >/dev/null; then
+    manual_review=1
+    echo "EOAs that fed their own ETH or wrapped tokens into move.sh (already exited to them by the first"
+    echo "certificate: check that the outputs credited to origin_SC_funds are not paid for with them):"
+    jq -r '.eoa_funding[] | "  \(.address): \(.amount) of token (\(.token_info.origin_network), \(.token_info.origin_token_address))"' "${manifest}"
+fi
 
 echo
 if [ "${manual_review}" -eq 1 ]; then
     echo "AUTOMATIC CHECKS PASSED — MANUAL REVIEW REQUIRED: ${tgz##*/} (case ${case_id}, nonce $(jq -r '.nonce' "${manifest}"))."
-    echo "Not verified end to end: contracts sent transactions and nothing automatic proves who controls them."
+    echo "Not verified end to end: contracts sent transactions (nothing automatic proves who controls them),"
+    echo "or EOAs fed value into move.sh (nothing automatic tells it apart from the contracts' own funds)."
     exit 3
 fi
 echo "VERIFIED: ${tgz##*/} (case ${case_id}, nonce $(jq -r '.nonce' "${manifest}"))"

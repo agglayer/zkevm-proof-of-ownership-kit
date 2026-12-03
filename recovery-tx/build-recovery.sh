@@ -27,6 +27,14 @@
 # first candidate. The outputs credited to a contract may not total more than it lost. No
 # candidate, or a call chain that reaches none, is refused.
 #
+# An EOA (no code before move.sh) whose balance of ETH or of a wrapped token went down fed value
+# into move.sh from funds that already exit to it (e.g. a swap of its tokens for a pool's ETH): it
+# is listed (EOA_FUNDING_OUT) so that the case goes to manual review.
+#
+# The result is checked with recovery-tx/validate-recovery.sh, which also refuses what aggkit
+# cannot turn into a certificate exit (a Transfer of 0, a Message without data, a placeholder
+# destination, two outputs that are the same leaf).
+#
 # The result goes to stdout ({"version": 1, "outputs": [...], "origin_SC_funds": [...]});
 # messages go to stderr.
 # submission/helpers/generate.sh runs this script on a fresh fork.
@@ -40,6 +48,8 @@
 #   RPC_URL         the fork (default http://127.0.0.1:8545)
 #   BRIDGE_ADDRESS  TESTING ONLY: the bridge contract (default: the zkEVM bridge,
 #                   0x2a3DD3EB832aF982ec71669E178424b10Dca2EDe)
+#   EOA_FUNDING_OUT a file to write the EOAs that fed value into move.sh to, as JSON:
+#                   [{address, token_info, amount}] (empty list: none)
 set -euo pipefail
 
 RPC_URL="${RPC_URL:-http://127.0.0.1:8545}"
@@ -71,7 +81,18 @@ die() {
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # bc without line wrapping (amounts are 256-bit).
 bc_run() { BC_LINE_LENGTH=0 bc; }
+# net_by_address <jq filter on flows.jsonl>: "address \t net change (decimal, signed)" per address
+# the selected flows touch. The net is a bc expression in hex (ibase=16), evaluated in one bc run.
+net_by_address() {
+    jq -r -s "[.[] | $1 | (.value | ltrimstr(\"0x\") | ascii_upcase) as \$v
+                | {a: .from, d: (\"-\" + \$v)}, {a: .to, d: (\"+\" + \$v)}]
+              | group_by(.a)[] | [.[0].a, (\"0\" + (map(.d) | join(\"\")))] | @tsv" "${work}/flows.jsonl" >"${work}/net.tsv"
+    [ -s "${work}/net.tsv" ] || return 0
+    { echo "ibase=16"; cut -f2 "${work}/net.tsv"; } | bc_run >"${work}/net.dec"
+    paste <(cut -f1 "${work}/net.tsv") "${work}/net.dec"
+}
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ "${BRIDGE_ADDRESS}" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "BRIDGE_ADDRESS '${BRIDGE_ADDRESS}' is not an address."
 bridge="$(lower "${BRIDGE_ADDRESS}")"
 network_id=""
@@ -209,19 +230,45 @@ while IFS= read -r asset; do
         flows_filter="select(.k == \"erc20\" and .token == \"${token}\")"
     fi
     printf '%s\t%s\n' "${asset}" "${token}" >>"${work}/assets.tsv"
-    # Net change per address, as a bc expression in hex (ibase=16), then evaluated in one bc run.
-    jq -r -s "[.[] | ${flows_filter} | (.value | ltrimstr(\"0x\") | ascii_upcase) as \$v
-                | {a: .from, d: (\"-\" + \$v)}, {a: .to, d: (\"+\" + \$v)}]
-              | group_by(.a)[] | [.[0].a, (\"0\" + (map(.d) | join(\"\")))] | @tsv" "${work}/flows.jsonl" >"${work}/net.tsv"
-    [ -s "${work}/net.tsv" ] || continue
-    { echo "ibase=16"; cut -f2 "${work}/net.tsv"; } | bc_run >"${work}/net.dec"
-    paste <(cut -f1 "${work}/net.tsv") "${work}/net.dec" | while IFS=$'\t' read -r addr net; do
+    net_by_address "${flows_filter}" | while IFS=$'\t' read -r addr net; do
         [[ "${net}" == -* ]] || continue
         if [ "${addr}" = "${bridge}" ] || [ "${addr}" = "0x0000000000000000000000000000000000000000" ]; then continue; fi
         [ "$(cast code "${addr}" --block "${before_block}" --rpc-url "${RPC_URL}")" != "0x" ] || continue
         printf '%s\t%s\t%s\n' "${asset}" "${addr}" "${net#-}"
     done >>"${work}/candidates.tsv"
 done < <(jq -r 'select(._asset != null) | ._asset' "${work}/outputs.jsonl" | sort -u)
+
+# EOAs that fed value into move.sh: gas is free on the fork, so an EOA (no code before move.sh)
+# whose balance of ETH or of a wrapped token (one the bridge minted, so in the certificate that
+# exits the EOA balances) went down paid with funds that already exit to it — e.g. a swap of its
+# own tokens for a pool's ETH, then bridged. The candidates above only see which contracts lost
+# the asset, not what they got in exchange, so such a case needs a manual review (generate.sh
+# records the list; verify-submission.sh exits 3).
+: >"${work}/eoa-funding.jsonl"
+{
+    printf '%s\t%s\n' "eth" 'select(.k == "eth")'
+    jq -r 'select(.k == "erc20") | .token' "${work}/flows.jsonl" | sort -u | while IFS= read -r token; do
+        info="$(cast call "${BRIDGE_ADDRESS}" "wrappedTokenToTokenInfo(address)(uint32,address)" "${token}" --rpc-url "${RPC_URL}")" \
+            || die "could not read wrappedTokenToTokenInfo(${token}) from the bridge."
+        on="$(sed -n 1p <<<"${info}")"
+        oa="$(sed -n 2p <<<"${info}")"
+        [[ "${on}" =~ ^[0-9]+$ && "${oa}" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "unexpected wrappedTokenToTokenInfo(${token}): ${info}"
+        [ "$(lower "${oa}")" != "0x0000000000000000000000000000000000000000" ] || continue # not a wrapped token
+        printf '%s\t%s\n' "${on}/$(lower "${oa}")" "select(.k == \"erc20\" and .token == \"${token}\")"
+    done
+} >"${work}/funding-assets.tsv"
+while IFS=$'\t' read -r asset flows_filter; do
+    net_by_address "${flows_filter}" | while IFS=$'\t' read -r addr net; do
+        [[ "${net}" == -* ]] || continue
+        if [ "${addr}" = "${bridge}" ] || [ "${addr}" = "0x0000000000000000000000000000000000000000" ]; then continue; fi
+        [ "$(cast code "${addr}" --block "${before_block}" --rpc-url "${RPC_URL}")" = "0x" ] || continue
+        if [ "${asset}" = "${eth_asset}" ]; then on=0; oa="0x0000000000000000000000000000000000000000"; else on="${asset%%/*}"; oa="${asset#*/}"; fi
+        echo "EOA ${addr} fed ${net#-} of token (${on}, ${oa}) into move.sh" >&2
+        jq -n -c --arg a "$(cast to-check-sum-address "${addr}")" --argjson on "${on}" --arg oa "$(cast to-check-sum-address "${oa}")" --arg amount "${net#-}" \
+            '{address: $a, token_info: {origin_network: $on, origin_token_address: $oa}, amount: $amount}'
+    done >>"${work}/eoa-funding.jsonl"
+done <"${work}/funding-assets.tsv"
+[ -z "${EOA_FUNDING_OUT:-}" ] || jq -s -c . "${work}/eoa-funding.jsonl" >"${EOA_FUNDING_OUT}"
 
 # Resolve each output: the only candidate of its asset, or the first candidate up its call chain.
 jq -R -s 'split("\n") | map(select(length > 0) | split("\t")) | reduce .[] as $c ({}; .[$c[0]] += [$c[1]])' \
@@ -276,4 +323,11 @@ jq -s --slurpfile cs "${work}/checksum.json" --slurpfile sums "${work}/sums.json
               | {token_info: (if $a == "eth"
                               then {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"}
                               else ($funded | map(select(._asset == $a)) | first | .token_info) end),
-                 amount: $sums[0][$a + "|" + $o]}]}]}' "${work}/resolved.jsonl"
+                 amount: $sums[0][$a + "|" + $o]}]}]}' "${work}/resolved.jsonl" >"${work}/recovery.json"
+
+# What aggkit refuses as a certificate exit (a Transfer of 0, a Message without data, a placeholder
+# destination, two outputs that are the same leaf) is refused here, before anyone signs.
+if ! "${script_dir}/validate-recovery.sh" "${work}/recovery.json" >/dev/null; then
+    die "move.sh gives outputs that cannot become certificate exits (see above). Change move.sh: bridge a positive amount, give every bridgeMessage non-empty data, send to your real destination address, and merge identical bridge calls into one (sum the amounts)."
+fi
+cat "${work}/recovery.json"

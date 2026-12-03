@@ -44,6 +44,8 @@ submission back, e.g. when the explanation of how the EOAs control an impersonat
 is missing or does not hold up. When `move.sh` impersonates a contract (a multisig, an owner
 contract), the script cannot prove who controls it: it ends with `MANUAL REVIEW REQUIRED` and exit
 code 3 instead of `VERIFIED` (0). Impersonating the locked contract itself is refused outright.
+The same happens when an EOA feeds its own ETH or wrapped tokens into `move.sh` (`eoa_funding` in
+the manifest): explain in the email why, and that the outputs are paid with the contracts' funds.
 
 ## Why every signature is mandatory
 

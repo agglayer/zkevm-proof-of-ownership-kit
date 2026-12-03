@@ -6,6 +6,10 @@
 #
 # Rules: only the fields below, all required; addresses are 0x + 40 hex; networks are uint32;
 # `outputs` has at least one entry; per token, `origin_SC_funds` totals what the outputs bridge.
+# And what aggkit refuses as a certificate exit: a destination_address of 0x0...0 or 0x...dEaD (the
+# kit's placeholders), a Transfer of amount 0, a Message with empty metadata or a zero sender, and
+# two outputs that are the same leaf (same leaf_type, token_info, destination and amount, and the
+# same metadata — for a Transfer, also when either has none).
 #
 # Fields:
 #   version    1
@@ -58,6 +62,8 @@ errors="$(jq -r '
   ["leaf_type", "token_info", "destination_network", "destination_address",
    "amount", "metadata"] as $fields
   | ["origin_network", "origin_token_address"] as $token_fields
+  | "0x0000000000000000000000000000000000000000" as $zero
+  | "0x000000000000000000000000000000000000dead" as $dead
   | . as $r
   | if type != "object" then "the top level must be a JSON object"
     else
@@ -90,8 +96,30 @@ errors="$(jq -r '
                   else "\($w).amount: must be an integer in base units, written as a string" end ),
                 ( if ($o.metadata | type) == "string" and ($o.metadata | test("^0x([0-9a-fA-F]{2})*$")) then empty
                   else "\($w).metadata: must be hex bytes (0x...)" end ),
-                ( if $o.leaf_type == "Transfer" and $o.destination_network != 0 then "\($w).destination_network: must be 0 (Ethereum) for a Transfer" else empty end )
-              end )
+                ( if $o.leaf_type == "Transfer" and $o.destination_network != 0 then "\($w).destination_network: must be 0 (Ethereum) for a Transfer" else empty end ),
+                # What aggkit cannot turn into a certificate exit.
+                ( if ($o.destination_address | addr) and ([$zero, $dead] | index($o.destination_address | ascii_downcase))
+                  then "\($w).destination_address is a placeholder (\($o.destination_address)): the funds would be lost" else empty end ),
+                ( if $o.leaf_type == "Transfer" and $o.amount == "0" then "\($w).amount: a Transfer of 0 cannot be a certificate exit" else empty end ),
+                ( if $o.leaf_type == "Message" and $o.metadata == "0x" then "\($w).metadata: a Message needs non-empty metadata (the message itself)" else empty end ),
+                ( if $o.leaf_type == "Message" and ($o.token_info | type) == "object" and (($o.token_info.origin_token_address | addr) and ($o.token_info.origin_token_address | ascii_downcase) == $zero)
+                  then "\($w).token_info.origin_token_address: the sender of a Message cannot be the zero address" else empty end )
+              end ),
+          # Two outputs that are the same leaf (no deposit count in it): aggkit refuses them. A
+          # Transfer with empty metadata gets the metadata of the token in the certificate, so it matches
+          # an otherwise identical Transfer whatever the metadata of the latter.
+          ( if any($r.outputs[]; (type != "object") or ((.token_info | type) != "object")
+                   or ([.leaf_type, .token_info.origin_network, .token_info.origin_token_address, .destination_network,
+                        .destination_address, .amount, .metadata] | map(type) != ["string", "number", "string", "number", "string", "string", "string"]))
+            then empty
+            else
+              [ $r.outputs | to_entries[] | {i: .key, m: (.value.metadata | ascii_downcase),
+                  k: (.value | [.leaf_type, (.token_info | lc_token), .destination_network, (.destination_address | ascii_downcase), .amount])} ]
+              | group_by(.k)[] | select(length > 1) as $g
+              | [range(0; $g | length) as $x | range($x + 1; $g | length) as $y | [$g[$x], $g[$y]]
+                 | select(.[0].m == .[1].m or (.[0].k[0] == "Transfer" and (.[0].m == "0x" or .[1].m == "0x")))][]
+              | "outputs[\(.[0].i)] and outputs[\(.[1].i)] are the same \(.[0].k[0]) exit (same token, destination and amount): aggkit refuses identical exits — merge them into one output (sum the amounts) or make them differ"
+            end )
         end ),
       ( if ($r | has("origin_SC_funds") | not) then "missing field: origin_SC_funds"
         elif ($r.origin_SC_funds | type) != "array" then "origin_SC_funds: must be a list"
