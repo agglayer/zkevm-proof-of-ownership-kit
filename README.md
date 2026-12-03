@@ -350,8 +350,9 @@ they would get after that certificate.
 ```
 
 The generated `move.sh` replays every bridge exit of the certificate, in the certificate's order and
-one per block, and fails unless each exit gets the next deposit count and the bridge ends with the
-certificate's `new_local_exit_root` (`getRoot()`). It runs in the same sandbox as any other
+one per block, and fails unless the bridge starts at the certificate's `prev_local_exit_root`
+(`getRoot()`, checked before any transaction), each exit gets the next deposit count and the bridge
+ends with the certificate's `new_local_exit_root`. It runs in the same sandbox as any other
 `move.sh`: only transactions from impersonated accounts, no state cheat codes.
 
 |                    Exit                     |                             Who sends it                             |                                           With which funds                                           |
@@ -368,7 +369,9 @@ certificate's `new_local_exit_root` (`getRoot()`). It runs in the same sandbox a
   with the certificate's `bridge_exits`. A `Message` without it, or whose metadata does not hash to
   the certificate's value, is refused.
 - `BRIDGE_ADDRESS` overrides the bridge (default: the zkEVM bridge).
-- The fork must be at the state right before the certificate. The certificate's
+- The fork must be at the state right before the certificate (its `getRoot()` is the certificate's
+  `prev_local_exit_root`). A certificate field with whitespace or a control character is refused, and
+  nothing is written. The certificate's
   `imported_bridge_exits` are not read. ETH is taken to be the L2's gas token.
 - **With `submission/verify.sh`**: `verify.sh` runs each case on the latest archived Anvil state
   (`metadata/anvil-state.json` of the latest run). For the run of a certificate that no case's

@@ -198,6 +198,7 @@ merkle_root() {
 }
 
 leaves="$(leaf_hash 0 0 "${ZERO}" 0 "${L1_DEST}" 1000 0x)"   # the bridge made in step 2
+PREV_ROOT="$(merkle_root "${leaves}")"   # the bridge's exit root before the certificate
 exits_json="[]"
 metadata_hex="[]"
 while read -r leaf_type origin_network origin_address dest_network dest_address amount metadata; do
@@ -214,8 +215,8 @@ EXPECTED_ROOT="$(merkle_root ${leaves})"
 [ "$(jq -r '.[0].metadata' <<<"${exits_json}")" = "${EMPTY_HASH}" ] || fail "unexpected hash of an empty metadata"
 
 CERT="${WORKDIR}/exit-certificate-signed.json"
-jq -n --arg root "${EXPECTED_ROOT}" --argjson exits "${exits_json}" \
-    '{network_id: 1, height: 0, prev_local_exit_root: "0x0000000000000000000000000000000000000000000000000000000000000000",
+jq -n --arg prev "${PREV_ROOT}" --arg root "${EXPECTED_ROOT}" --argjson exits "${exits_json}" \
+    '{network_id: 1, height: 0, prev_local_exit_root: $prev,
       new_local_exit_root: $root, bridge_exits: $exits, imported_bridge_exits: []}' >"${CERT}"
 # The raw metadata in the two accepted formats: the tool's step G output (base64) and a hex array.
 METADATA="${WORKDIR}/step-g-new-local-exit-root.json"
@@ -255,6 +256,20 @@ expect_fail "--fund is refused for a token of the L2 itself" "token of the L2 it
 jq '.bridge_exits[0].dest_address = "0x1111; touch /tmp/x"' "${CERT}" >"${WORKDIR}/cert-bad.json"
 expect_fail "a field that is not what it should be is refused" "exit 0:" generate "${WORKDIR}/cert-bad.json" --metadata "${METADATA}"
 if grep -q '^#!/bin/bash' "${WORKDIR}/neg.out"; then fail "a refused certificate still wrote a script"; fi
+# A newline in a field must not split its exit into two lines, i.e. become commands in move.sh: here a
+# Transfer's metadata (not used by the replay) and a raw --metadata entry, each carrying a fake exit.
+injected=$'x\n$(touch${IFS}/tmp/pwn) Transfer 0 '"${ZERO}"' 0 0x00000000000000000000000000000000000000bb 2 -'
+jq --arg m "${injected}" '.bridge_exits[0].metadata = $m' "${CERT}" >"${WORKDIR}/cert-newline.json"
+jq --arg m "${injected}" '.[0] = $m' "${WORKDIR}/metadata-hex.json" >"${WORKDIR}/metadata-newline.json"
+for args in "${WORKDIR}/cert-newline.json --metadata ${METADATA}" "${CERT} --metadata ${WORKDIR}/metadata-newline.json"; do
+    # shellcheck disable=SC2086  # the certificate and its options
+    if generate ${args} >"${WORKDIR}/move-newline.sh" 2>"${WORKDIR}/neg.out"; then
+        fail "a field with a newline was not refused (${args})"
+    fi
+    grep -q "whitespace or a control character" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "a field with a newline: unexpected message"; }
+    [ ! -s "${WORKDIR}/move-newline.sh" ] || fail "a field with a newline still wrote a script"
+    echo "  ok (failed as expected, nothing written): a field with a newline (${args##*/})"
+done
 
 # ---------------------------------------------------------------- 5. replay
 step "5. Replay on the shadow-fork (block ${STABLE_BLOCK}) with recovery-tx/run.sh"
@@ -271,6 +286,12 @@ expect_fail "a bridge that does not end with the certificate's exit root fails" 
 
 fresh_fork
 [ "$(cast call "${BRIDGE}" 'depositCount()(uint256)' --rpc-url "${RPC_URL}")" = "1" ] || fail "the fork should start with 1 deposit"
+# Negative: a fork whose exit root is not the certificate's prev_local_exit_root fails before any transaction.
+jq '.prev_local_exit_root = "0x00000000000000000000000000000000000000000000000000000000000000ff"' "${CERT}" >"${WORKDIR}/cert-prev.json"
+generate "${WORKDIR}/cert-prev.json" --metadata "${METADATA}" --fund "${EXIT_ADDRESS}" >"${WORKDIR}/move-prev.sh"
+expect_fail "a fork that is not at the certificate's prev_local_exit_root fails first" "the certificate's prev_local_exit_root is" \
+    run_move "${WORKDIR}/move-prev.sh"
+[ "$(cast call "${BRIDGE}" 'depositCount()(uint256)' --rpc-url "${RPC_URL}")" = "1" ] || fail "the prev_local_exit_root check let a bridge through"
 supply_before="$(cast call "${WRAPPED_TOKEN}" 'totalSupply()(uint256)' --rpc-url "${RPC_URL}")"   # 500
 run_move "${MOVE}" | tee "${WORKDIR}/move.out"
 i=0
@@ -303,8 +324,9 @@ for sender in "${ETH_HOLDER}" "${WRAPPED_HOLDER}" "${NATIVE_HOLDER}" "${MESSAGE_
     grep -qi "^${sender}$" "${WORKDIR}/list.out" || fail "${sender} is not listed as a sender"
 done
 
-# Negative: a second replay on the same fork fails (the holders' funds are gone).
-expect_fail "replaying the certificate twice on the same fork fails" "exit 0 (bridgeAsset, ETH)" run_move "${MOVE}"
+# Negative: a second replay on the same fork fails before any transaction (the exit root has moved on).
+expect_fail "replaying the certificate twice on the same fork fails" "the certificate's prev_local_exit_root is" run_move "${MOVE}"
+[ "$(cast call "${BRIDGE}" 'depositCount()(uint256)' --rpc-url "${RPC_URL}")" = "8" ] || fail "the second replay bridged something"
 
 # ---------------------------------------------------------------- 6. state for submission/verify.sh
 step "6. The state after the certificate, as submission/verify.sh loads it (LOAD_STATE)"

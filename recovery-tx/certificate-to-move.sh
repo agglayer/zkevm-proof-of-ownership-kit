@@ -3,8 +3,9 @@
 # exit certificate (aggkit's exit_certificate tool: exit-certificate-signed.json /
 # exit-certificate-full.json), in the certificate's order. Run on a fork that is at the state right
 # before the certificate, it leaves the bridge's exit tree as it is after it: the generated script
-# checks that each exit gets the next deposit count and, at the end, that the bridge's getRoot()
-# equals the certificate's new_local_exit_root.
+# checks, before any transaction, that the bridge's getRoot() is the certificate's
+# prev_local_exit_root, then that each exit gets the next deposit count and, at the end, that
+# getRoot() equals the certificate's new_local_exit_root.
 #
 # For each exit, in order (one exit per block: the deposit counts follow the certificate):
 #   - Transfer: the sender is the exit's dest_address (in the tool's certificate, the holder of the
@@ -56,11 +57,17 @@ done
 usage="Usage: recovery-tx/certificate-to-move.sh <certificate.json> [--metadata <file>] [--fund <address>]... > move.sh"
 die() { echo "Error: $*" >&2; exit 1; }
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+# is_uint <value> <max>: a decimal number (no leading zeros) not above <max>.
+is_uint() {
+    [[ "$1" =~ ${uint_re} ]] || return 1
+    [ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
+}
 
 addr_re='^0x[0-9a-fA-F]{40}$'
 hash_re='^0x[0-9a-f]{64}$'
-uint32_re='^[0-9]{1,10}$'
-uint256_re='^[0-9]{1,78}$'
+uint_re='^(0|[1-9][0-9]*)$'   # decimal, no leading zeros
+uint32_max=4294967295
+uint256_max=115792089237316195423570985008687907853269984665640564039457584007913129639935
 hex_re='^0x([0-9a-f]{2})*$'
 zero_address="0x0000000000000000000000000000000000000000"
 empty_metadata_hash="0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"  # keccak256 of no bytes
@@ -102,10 +109,12 @@ jq -e '(.bridge_exits | type) == "array"' "${certificate}" >/dev/null 2>&1 \
 # Every value below ends up in a shell script: nothing is used before it matches its pattern.
 network_id="$(jq -r '.network_id' "${certificate}")"
 height="$(jq -r '.height' "${certificate}")"
+prev_local_exit_root="$(jq -r '.prev_local_exit_root | tostring | ascii_downcase' "${certificate}")"
 new_local_exit_root="$(jq -r '.new_local_exit_root | tostring | ascii_downcase' "${certificate}")"
 exit_count="$(jq -r '.bridge_exits | length' "${certificate}")"
-[[ "${network_id}" =~ ${uint32_re} ]] || die "the certificate's network_id is not a number: ${network_id}"
-[[ "${height}" =~ ^[0-9]{1,20}$ ]] || die "the certificate's height is not a number: ${height}"
+is_uint "${network_id}" "${uint32_max}" || die "the certificate's network_id is not a uint32: ${network_id}"
+is_uint "${height}" 18446744073709551615 || die "the certificate's height is not a uint64: ${height}"
+[[ "${prev_local_exit_root}" =~ ${hash_re} ]] || die "the certificate's prev_local_exit_root is not a 32-byte hash: ${prev_local_exit_root}"
 [[ "${new_local_exit_root}" =~ ${hash_re} ]] || die "the certificate's new_local_exit_root is not a 32-byte hash: ${new_local_exit_root}"
 [ "${exit_count}" -gt 0 ] || die "the certificate has no bridge exits: nothing to replay."
 
@@ -123,25 +132,34 @@ if [ -n "${metadata_file}" ]; then
 fi
 
 # One line per exit: index, leaf type, origin network, origin token, destination network,
-# destination address, amount, metadata hash, raw metadata ("-" when there is none).
+# destination address, amount, metadata hash, raw metadata ("-" when there is none). A field with
+# whitespace or a control character (e.g. a newline, which would split the exit in two lines) is
+# refused here; each field is then checked against its pattern below.
 exits="$(jq -r --arg kind "${metadata_kind}" --slurpfile meta "${metadata_file:-/dev/null}" '
     (if $kind == "base64" then $meta[0].bridgeExitMetadata elif $kind == "hex" then $meta[0] else [] end) as $raw
     | .bridge_exits | to_entries[] | .key as $i | .value
     | [ $i, .leaf_type, (.token_info.origin_network // 0), (.token_info.origin_token_address // "0x0000000000000000000000000000000000000000"),
         .dest_network, .dest_address, .amount, (.metadata // "-"), ($raw[$i] // "-") ]
-    | map(tostring | if . == "" then "-" else . end) | join(" ")' "${certificate}")"
+    | map(tostring | if . == "" then "-"
+          elif test("[\\s\\p{Cc}]") then error("exit \($i): a field has whitespace or a control character: \(tojson)")
+          else . end)
+    | join(" ")' "${certificate}")" || die "the certificate's bridge exits (or the --metadata entries) cannot be read safely: see above."
 
 # Prints the lines of the exits. Nothing is written to stdout unless every exit is valid.
 emit_exits() {
     tokens=""   # newline-joined "<origin network>:<origin token>" of the wrapped tokens already resolved
+    local read_count=0
     while IFS=' ' read -r i leaf_type origin_network origin_token dest_network dest_address amount metadata_hash raw extra; do
+        # One line per exit, in order: the index must be the next one (it is written into the script).
+        [ "${i}" = "${read_count}" ] || die "exit ${read_count}: its line starts with '${i}': the certificate's bridge exits were not read one per line."
+        read_count=$((read_count + 1))
         [ -z "${extra}" ] || die "exit ${i}: unexpected spaces in its fields."
         [[ "${leaf_type}" =~ ^(Transfer|Message)$ ]] || die "exit ${i}: unknown leaf_type '${leaf_type}' (expected Transfer or Message)."
-        [[ "${origin_network}" =~ ${uint32_re} ]] || die "exit ${i}: token_info.origin_network is not a number: ${origin_network}"
+        is_uint "${origin_network}" "${uint32_max}" || die "exit ${i}: token_info.origin_network is not a uint32: ${origin_network}"
         [[ "${origin_token}" =~ ${addr_re} ]] || die "exit ${i}: token_info.origin_token_address is not an address: ${origin_token}"
-        [[ "${dest_network}" =~ ${uint32_re} ]] || die "exit ${i}: dest_network is not a number: ${dest_network}"
+        is_uint "${dest_network}" "${uint32_max}" || die "exit ${i}: dest_network is not a uint32: ${dest_network}"
         [[ "${dest_address}" =~ ${addr_re} ]] || die "exit ${i}: dest_address is not an address: ${dest_address}"
-        [[ "${amount}" =~ ${uint256_re} ]] || die "exit ${i}: amount is not a decimal number: ${amount}"
+        is_uint "${amount}" "${uint256_max}" || die "exit ${i}: amount is not a decimal uint256: ${amount}"
         origin_token="$(lower "${origin_token}")"
         dest_address="$(lower "${dest_address}")"
 
@@ -201,7 +219,8 @@ emit_exits() {
                 ;;
         esac
     done <<<"${exits}"
-
+    [ "${read_count}" = "${exit_count}" ] \
+        || die "${read_count} exit line(s) read, the certificate has ${exit_count} bridge exits."
 }
 exit_lines="$(emit_exits)"
 
@@ -211,8 +230,9 @@ cat <<HEADER
 #
 # Replays on the shadow-fork the ${exit_count} bridge exit(s) of the agglayer certificate of network
 # ${network_id}, height ${height}, in the certificate's order, one per block. The fork must be at the
-# state right before that certificate. It checks that each exit gets the next deposit count and
-# that the bridge ends with the certificate's new_local_exit_root.
+# state right before that certificate (checked first: the bridge's getRoot() must be the certificate's
+# prev_local_exit_root). It checks that each exit gets the next deposit count and that the bridge
+# ends with the certificate's new_local_exit_root.
 #
 # Run it from the repo root with: ./recovery-tx/run.sh <this file>
 set -euo pipefail
@@ -221,6 +241,7 @@ RPC_URL="\${RPC_URL:-http://127.0.0.1:8545}"
 BRIDGE="${BRIDGE_ADDRESS}"
 NETWORK_ID="${network_id}"
 EXIT_COUNT="${exit_count}"
+PREV_LOCAL_EXIT_ROOT="${prev_local_exit_root}"
 NEW_LOCAL_EXIT_ROOT="${new_local_exit_root}"
 HEADER
 
@@ -311,6 +332,9 @@ network="${network%% *}"   # cast prints large numbers as "2000000 [2e6]"
 FIRST_DEPOSIT_COUNT="$(cast call "${BRIDGE}" "depositCount()(uint256)" --rpc-url "${RPC_URL}")"
 FIRST_DEPOSIT_COUNT="${FIRST_DEPOSIT_COUNT%% *}"
 [[ "${FIRST_DEPOSIT_COUNT}" =~ ^[0-9]{1,10}$ ]] || die "unexpected depositCount() of the bridge: ${FIRST_DEPOSIT_COUNT}"
+root="$(cast call "${BRIDGE}" "getRoot()(bytes32)" --rpc-url "${RPC_URL}")"
+[ "${root}" = "${PREV_LOCAL_EXIT_ROOT}" ] \
+    || die "the bridge's exit root is ${root}, the certificate's prev_local_exit_root is ${PREV_LOCAL_EXIT_ROOT}: the fork is not at the state right before this certificate. Nothing was replayed."
 echo "Replaying ${EXIT_COUNT} bridge exit(s) on ${BRIDGE}, from the deposit count ${FIRST_DEPOSIT_COUNT} ..."
 
 HELPERS
@@ -324,6 +348,6 @@ count="${count%% *}"
     || die "the bridge's deposit count is ${count}, expected $((FIRST_DEPOSIT_COUNT + EXIT_COUNT)): something else bridged meanwhile."
 root="$(cast call "${BRIDGE}" "getRoot()(bytes32)" --rpc-url "${RPC_URL}")"
 [ "${root}" = "${NEW_LOCAL_EXIT_ROOT}" ] \
-    || die "the bridge's exit root is ${root}, the certificate's new_local_exit_root is ${NEW_LOCAL_EXIT_ROOT}: the fork was not at the state right before this certificate, or a replayed exit differs from the certificate's."
+    || die "the bridge's exit root is ${root}, the certificate's new_local_exit_root is ${NEW_LOCAL_EXIT_ROOT}: a replayed exit differs from the certificate's."
 echo "Done: ${EXIT_COUNT} exit(s) replayed, deposit counts ${FIRST_DEPOSIT_COUNT}..$((count - 1)), exit root ${root} = the certificate's new_local_exit_root."
 FOOTER

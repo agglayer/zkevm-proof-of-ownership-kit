@@ -89,13 +89,14 @@ plain and step-by-step.
   `signatures.json`), `certificate-to-move.sh` (Polygon side, not part of a
   submission: from an agglayer exit certificate of aggkit's `exit_certificate` tool, writes the
   `move.sh` that replays its bridge exits in order, one per block, so the fork ends at the state after
-  the certificate; the generated script checks each exit's deposit count and the final `getRoot()`
-  against `new_local_exit_root`. Senders: a `Transfer`'s `dest_address`, a `Message`'s
+  the certificate; the generated script checks `getRoot()` against `prev_local_exit_root` before any
+  transaction, each exit's deposit count, and the final `getRoot()` against `new_local_exit_root`. Senders: a `Transfer`'s `dest_address`, a `Message`'s
   `token_info.origin_token_address`, with their own funds; `--fund <address>` makes the impersonated
   bridge give that sender each exit's amount first (ETH transfer or wrapped-token mint — transactions,
   not cheat codes, so it runs in the sandbox); `--metadata` gives the Messages' raw metadata, checked
   against the certificate's hash. Every certificate field is pattern-checked before it is written
-  into the script).
+  into the script; a field with whitespace or a control character is refused, and the exits read must
+  be the certificate's, in order).
 - `ownership-proof/` — `message-template.txt` (the fixed proof message, bound to the case by the
   case hash), `case-hash.sh` (the case hash: sha256 of the sha256 lines of
   `recovery.json` and `move.sh`), `sign-message.sh` (EIP-191 signing via hardware wallet / keystore /

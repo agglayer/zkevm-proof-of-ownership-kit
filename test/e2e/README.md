@@ -74,8 +74,10 @@ tree:
    `submission/verify.sh` does): it starts with the 8 deposits and the same exit root.
 
 Negative cases: a `Message` without its raw metadata, a metadata that does not hash to the
-certificate's value or is not aligned, `--fund` for a token of the L2, a field with shell code in it;
-on the fork, an exit whose sender does not hold the funds (no `--fund`), a certificate with another
+certificate's value or is not aligned, `--fund` for a token of the L2, a field with shell code in it,
+a field (a `Transfer`'s metadata, a raw `--metadata` entry) with a newline that carries a fake exit
+(refused, nothing written); on the fork, an exit whose sender does not hold the funds (no `--fund`), a
+certificate with another `prev_local_exit_root` (fails before any transaction) or another
 `new_local_exit_root`, and a second replay on the same fork.
 
 Optional env: `ANVIL_IMAGE`, `CHAIN_PORT` (18555), `ANVIL_PORT` (18556), `E2E_WORKDIR`, `E2E_KEEP`.
