@@ -98,6 +98,11 @@ proven by signatures from the EOA(s) that control it on-chain, together with an 
 control path in your submission. Nothing automatic can check that, so such a submission is **not**
 given a plain `VERIFIED`: `verify-submission.sh` ends with "MANUAL REVIEW REQUIRED" (exit code 3).
 
+The same happens when an EOA feeds its own ETH or wrapped tokens into `move.sh` (its balance of them
+goes down; the manifest lists it in `eoa_funding`). Those balances already exit to that EOA through
+the first certificate, so the outputs must be paid with the contracts' funds, not with them (e.g. not
+by swapping your tokens for a pool's ETH and bridging it): explain why in the email.
+
 The bridge can be called by the locked contract (through its own logic, e.g. an `execute` function
 called by an EOA that signs) or by an EOA the funds were moved to first. If `move.sh` impersonates
 the locked contract itself, that is a contract sender like any other: no signature, manual review.

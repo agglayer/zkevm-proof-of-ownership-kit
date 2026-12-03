@@ -14,7 +14,9 @@
    the vault call `bridgeAsset` (4 ETH to network 0) and `bridgeMessage`; runs it with
    `recovery-tx/run.sh` and builds `recovery.json` (two outputs) with `recovery-tx/build-recovery.sh`;
    then checks that `validate-recovery.sh` refuses broken variants of it (version, missing/unknown
-   fields, leaf type, network, amount, address, metadata, the origin_SC_funds section and its totals, uint32 range);
+   fields, leaf type, network, amount, address, metadata, the origin_SC_funds section and its totals, uint32 range,
+   and what aggkit refuses as an exit: a Transfer of 0, a Message without data, a placeholder destination,
+   two identical exits);
 6. signs with the owner (and the destination, an extra valid signature; temporary keystore), then checks with
    `recovery-tx/list-impersonated.sh --signatures` and `ownership-proof/verify-signature.sh`;
 7. checks that a tampered signature does not verify;
@@ -27,11 +29,14 @@
    `bridgeMessage` carrying ETH, checking both kinds of balance in the manifest. Bridging a token
    native to the chain is refused. `origin_SC_funds` is checked in each, resolved per bridge call
    when two vaults lose ETH, and refused when no contract paid, when a contract is credited more
-   than it lost, or when a bridge call's chain reaches none of several contracts.
+   than it lost, or when a bridge call's chain reaches none of several contracts. A `move.sh` that
+   bridges the same amount twice to one wallet is refused before signing (one leaf twice), and one where
+   the owner feeds 1 ETH of its own into a contract lists it in `eoa_funding`.
 
 9. runs `submission/verify-submission.sh` on the `.tgz` (it starts its own fork), which unpacks it,
    re-runs `move.sh`, checks that it gives `recovery.json`, the impersonated addresses and the signatures, and compares
-   them with `manifest.json`.
+   them with `manifest.json`. The `eoa_funding` package ends with exit code 3 (manual review), and a
+   manifest that hides it is refused.
 
 10. runs `submission/verify.sh` with `STATE_URI` pointing at a local archive of two runs (the plain
     fork, and the fork after two more deposits) in the `exit_certificate` layout (`zstd` objects,

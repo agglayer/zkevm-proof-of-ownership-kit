@@ -314,10 +314,14 @@ while IFS= read -r tx; do
 done <<<"${tx_hashes}"
 senders="$(printf '%s' "${senders}" | sort -u)"
 
+eoa_funding_file="$(mktemp)"
 # tx_hashes is a newline-separated list of plain hashes (read from the RPC and used as-is).
 # shellcheck disable=SC2086
-built="$(RPC_URL="${RPC_URL}" "${repo_root}/recovery-tx/build-recovery.sh" ${tx_hashes})" \
-    || die "could not build the outputs from the transactions of move.sh — see above."
+built="$(RPC_URL="${RPC_URL}" EOA_FUNDING_OUT="${eoa_funding_file}" "${repo_root}/recovery-tx/build-recovery.sh" ${tx_hashes})" \
+    || { rm -f "${eoa_funding_file}"; die "could not build the outputs from the transactions of move.sh — see above."; }
+# EOAs that fed their own ETH / wrapped tokens into move.sh (see build-recovery.sh): manual review.
+eoa_funding="$(jq -c . "${eoa_funding_file}")"
+rm -f "${eoa_funding_file}"
 
 # The bridge must have really taken what the events say. Per token (ETH also counts what the
 # bridgeMessages carry): ETH stays in the bridge (its balance grows by the amount), wrapped tokens
@@ -406,6 +410,11 @@ done <<<"${senders}"
 required="$(printf '%s' "${eoa_senders}" | sed '/^$/d' | sort -u)"
 echo "EOAs that must sign (every impersonated EOA sender):"
 [ -z "${required}" ] || printf '%s\n' "${required}" | sed 's/^/  /'
+if [ "${eoa_funding}" != "[]" ]; then
+    echo "EOAs that fed their own ETH or wrapped tokens into move.sh (those balances already exit to them"
+    echo "through the first certificate, so the case needs a manual review: explain it in the email):"
+    jq -r '.[] | "  \(.address): \(.amount) of token (\(.token_info.origin_network), \(.token_info.origin_token_address))"' <<<"${eoa_funding}"
+fi
 if [ -n "${contract_senders}" ]; then
     echo "Contracts that sent transactions (they cannot sign; their controlling EOAs must, and you"
     echo "explain that control path in the email — see submission/SUBMIT.md):"
@@ -505,6 +514,7 @@ jq -n \
     --argjson eoa_senders "$(to_json_array "${eoa_senders}")" \
     --argjson contract_senders "$(to_json_array "${contract_senders}")" \
     --argjson required_signers "$(to_json_array "${required}")" \
+    --argjson eoa_funding "${eoa_funding}" \
     --slurpfile recovery "${recovery_path}" \
     --argjson balances "${balances}" \
     --argjson files "${files_json}" \
@@ -513,7 +523,7 @@ jq -n \
       head_before: $head_before, head_after: $head_after,
       nonce: $nonce, outputs: $recovery[0].outputs, balances: $balances,
       tx_hashes: $tx_hashes, eoa_senders: $eoa_senders, contract_senders: $contract_senders,
-      required_signers: $required_signers, files: $files}' >"${stage}/manifest.json"
+      required_signers: $required_signers, eoa_funding: $eoa_funding, files: $files}' >"${stage}/manifest.json"
 
 echo "Generated in ${out_dir}:"
 for generated_file in "${out_dir}"/*; do echo "  ${generated_file##*/}"; done

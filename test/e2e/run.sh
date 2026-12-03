@@ -298,6 +298,13 @@ bad_recovery "a bridgeAsset to another network" '.outputs[0].destination_network
 bad_recovery "a numeric amount" '.outputs[0].amount = 5' "amount: must be an integer"
 bad_recovery "a bad address" '.outputs[0].destination_address = "0x12"' "destination_address: must be an address"
 bad_recovery "no token_info" 'del(.outputs[0].token_info)' "outputs[0]: missing field: token_info"
+# What aggkit cannot turn into a certificate exit.
+bad_recovery "a Transfer of 0" '.outputs[0].amount = "0"' "outputs[0].amount: a Transfer of 0 cannot be a certificate exit"
+bad_recovery "a Message without data" '.outputs[1].metadata = "0x"' "outputs[1].metadata: a Message needs non-empty metadata"
+bad_recovery "a zero destination" '.outputs[0].destination_address = "0x0000000000000000000000000000000000000000"' "outputs[0].destination_address is a placeholder"
+bad_recovery "a 0x...dEaD destination" '.outputs[0].destination_address = "0x000000000000000000000000000000000000dEaD"' "outputs[0].destination_address is a placeholder"
+bad_recovery "two identical Transfers" '.outputs += [.outputs[0]]' "outputs[0] and outputs[2] are the same Transfer exit"
+bad_recovery "a Transfer identical but for an empty metadata" '.outputs += [.outputs[0] | .metadata = "0x12"]' "outputs[0] and outputs[2] are the same Transfer exit"
 bad_recovery "token_info not an object" '.outputs[0].token_info = 0' "outputs[0].token_info: must be an object"
 bad_recovery "a missing token_info field" 'del(.outputs[0].token_info.origin_token_address)' "outputs[0].token_info: missing field: origin_token_address"
 bad_recovery "an unknown token_info field" '.outputs[0].token_info.origin_address = "0x"' "outputs[0].token_info: unknown field: origin_address"
@@ -565,7 +572,7 @@ cp -r "${CASE_DIR}" "${CASE_TOKENS}"
 rm "${CASE_TOKENS}/recovery.json"
 echo '[]' >"${CASE_TOKENS}/signatures.json"
 wrapped_call="$(cast calldata "bridgeAsset(uint32,address,uint256,address,bool,bytes)" 0 "${DEST}" 200 "${WRAPPED_TOKEN}" true 0x)"
-msg_call="$(cast calldata "bridgeMessage(uint32,address,bool,bytes)" "${MESSAGE_NETWORK}" "${DEST}" true 0x)"
+msg_call="$(cast calldata "bridgeMessage(uint32,address,bool,bytes)" "${MESSAGE_NETWORK}" "${DEST}" true 0xbeef)"
 cat >"${CASE_TOKENS}/move.sh" <<TOKENS
 #!/bin/bash
 set -euo pipefail
@@ -581,7 +588,7 @@ pkg "${CASE_TOKENS}" --allow-test-fork --output-dir "${WORKDIR}/out-tokens" >"${
     || { cat "${WORKDIR}/package-tokens.out" >&2; fail "packaging the token case failed"; }
 jq -e --arg l1 "$(cs "${L1_TOKEN}")" --arg v "$(cs "${VAULT}")" '(.outputs | length) == 2
     and (.outputs[0] | .leaf_type == "Transfer" and .token_info == {origin_network: 0, origin_token_address: $l1} and .amount == "200")
-    and (.outputs[1] | .leaf_type == "Message" and .token_info.origin_token_address == $v and .amount == "7" and .metadata == "0x")
+    and (.outputs[1] | .leaf_type == "Message" and .token_info.origin_token_address == $v and .amount == "7" and .metadata == "0xbeef")
     and .origin_SC_funds == [{address: $v, tokens: [{token_info: {origin_network: 0, origin_token_address: $l1}, amount: "200"},
                                                     {token_info: {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"}, amount: "7"}]}]' \
     "${CASE_TOKENS}/recovery.json" >/dev/null || { cat "${CASE_TOKENS}/recovery.json" >&2; fail "unexpected recovery.json for the token case"; }
@@ -609,7 +616,7 @@ for f in manifest.json recovery.json move.sh signatures.json fork.log run.log; d
 done
 jq -e --arg nonce "${NONCE}" --arg owner "${OWNER}" --argjson outputs "$(jq -c '.outputs' "${CASE_DIR}/recovery.json")" '
     .test_fork == true and .nonce == $nonce and (.tx_hashes | length) == 2
-    and .required_signers == [$owner | ascii_downcase] and .contract_senders == []
+    and .required_signers == [$owner | ascii_downcase] and .contract_senders == [] and .eoa_funding == []
     and .outputs == $outputs
     and .balances == [{token_info: {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"},
         measured: "bridge_balance", address: (.balances[0].address), before: "0", after: "'"${ASSET_WEI}"'",
@@ -658,18 +665,19 @@ new_case() { # <dir>: a copy of the main case without recovery.json nor signatur
     echo '[]' >"$1/signatures.json"
 }
 HALF_ETH=500000000000000000
+QUARTER_ETH=250000000000000000   # vault2's share: two equal Transfers to one wallet would be one leaf twice
 # Positive: two contracts lose ETH (the vault and vault2), so each bridge call is followed up its
 # own call chain to the vault that made it.
 CASE_MULTI="${WORKDIR}/case-multi"
 new_case "${CASE_MULTI}"
 { printf '#!/bin/bash\nset -euo pipefail\n'
   bridge_calls "${VAULT}" "${OWNER}" "${DEST}" "${HALF_ETH}"
-  bridge_calls "${VAULT2}" "${CONTROLLER}" "${DEST}" "${HALF_ETH}"; } >"${CASE_MULTI}/move.sh"
+  bridge_calls "${VAULT2}" "${CONTROLLER}" "${DEST}" "${QUARTER_ETH}"; } >"${CASE_MULTI}/move.sh"
 expect_fail "prepare-submission.sh writes recovery.json for two vaults, then asks for the owner's signature" \
     pkg "${CASE_MULTI}" --allow-test-fork --output-dir "${WORKDIR}/out-multi"
 jq -e --arg v "$(cs "${VAULT}")" --arg v2 "$(cs "${VAULT2}")" \
     '.origin_SC_funds == [{address: $v, tokens: [{token_info: {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"}, amount: "500000000000000000"}]},
-                             {address: $v2, tokens: [{token_info: {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"}, amount: "500000000000000000"}]}]' "${CASE_MULTI}/recovery.json" >/dev/null \
+                             {address: $v2, tokens: [{token_info: {origin_network: 0, origin_token_address: "0x0000000000000000000000000000000000000000"}, amount: "250000000000000000"}]}]' "${CASE_MULTI}/recovery.json" >/dev/null \
     || { cat "${CASE_MULTI}/recovery.json" >&2; fail "unexpected origin_SC_funds with two vaults"; }
 echo "  origin_SC_funds lists both vaults, each with what its bridge calls took"
 
@@ -713,6 +721,47 @@ expect_fail "prepare-submission.sh refuses a bridge call whose chain reaches non
     pkg "${CASE_AMBIG}" --allow-test-fork --output-dir "${OUT_DIR}"
 grep -q "could not find the contract that held the funds" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the origin_SC_funds message"; }
 
+# Negative: move.sh bridges the same amount twice to the same wallet: the same leaf twice, which aggkit
+# refuses; build-recovery.sh refuses it before anyone signs.
+CASE_DUP="${WORKDIR}/case-dup"
+new_case "${CASE_DUP}"
+{ printf '#!/bin/bash\nset -euo pipefail\n'
+  bridge_calls "${VAULT}" "${OWNER}" "${DEST}" "${HALF_ETH}"
+  bridge_calls "${VAULT}" "${OWNER}" "${DEST}" "${HALF_ETH}"; } >"${CASE_DUP}/move.sh"
+expect_fail "prepare-submission.sh refuses two identical bridge calls" \
+    pkg "${CASE_DUP}" --allow-test-fork --output-dir "${OUT_DIR}"
+{ grep -q "cannot become certificate exits" "${WORKDIR}/neg.out" && grep -q "are the same Transfer exit" "${WORKDIR}/neg.out"; } \
+    || { cat "${WORKDIR}/neg.out" >&2; fail "expected the identical-exits message"; }
+[ ! -f "${CASE_DUP}/recovery.json" ] || fail "recovery.json written for identical exits"
+
+# Manual review: the owner (an EOA) feeds 1 ETH of its own into a contract (vault2) during move.sh,
+# while the vault bridges. That ETH already exits to the owner through the first certificate, so
+# the case is listed in eoa_funding and the verifier asks for a manual review (exit 3).
+CASE_FEED="${WORKDIR}/case-feed"
+new_case "${CASE_FEED}"
+{ cat <<FEED
+#!/bin/bash
+set -euo pipefail
+cast send --unlocked --from "${OWNER}" "${VAULT2}" --value 1000000000000000000 --json --rpc-url "\${RPC_URL}"
+FEED
+  bridge_calls "${VAULT}" "${OWNER}" "${DEST}" "${HALF_ETH}"; } >"${CASE_FEED}/move.sh"
+expect_fail "prepare-submission.sh writes recovery.json for the EOA-funding case, then asks for the owner's signature" \
+    pkg "${CASE_FEED}" --allow-test-fork --output-dir "${WORKDIR}/out-feed"
+[ -f "${CASE_FEED}/recovery.json" ] || { cat "${WORKDIR}/neg.out" >&2; fail "recovery.json not written for the EOA-funding case"; }
+ADDRESS="${OWNER}" NONCE="${NONCE}" "${repo_root}/ownership-proof/sign-message.sh" "${CASE_FEED}/signatures.json" \
+    --keystore "${KS_DIR}/owner" --password pw >/dev/null
+pkg "${CASE_FEED}" --allow-test-fork --output-dir "${WORKDIR}/out-feed" >"${WORKDIR}/package-feed.out" \
+    || { cat "${WORKDIR}/package-feed.out" >&2; fail "packaging the EOA-funding case failed"; }
+grep -q "fed their own ETH or wrapped tokens" "${WORKDIR}/package-feed.out" || fail "expected the EOA-funding note when packaging"
+PKG_FEED="$(ls "${WORKDIR}"/out-feed/case-feed-*.tgz)"
+mkdir -p "${WORKDIR}/unpacked-feed"
+tar -xzf "${PKG_FEED}" -C "${WORKDIR}/unpacked-feed"
+jq -e --arg o "$(cs "${OWNER}")" '.eoa_funding == [{address: $o, token_info: {origin_network: 0,
+    origin_token_address: "0x0000000000000000000000000000000000000000"}, amount: "1000000000000000000"}]' \
+    "${WORKDIR}/unpacked-feed/case-feed/manifest.json" >/dev/null \
+    || { jq '.eoa_funding' "${WORKDIR}/unpacked-feed/case-feed/manifest.json" >&2; fail "unexpected eoa_funding"; }
+echo "  package ok with an EOA that fed its own ETH (eoa_funding lists it)"
+
 # ---------------------------------------------------------------- 9. verify-submission.sh
 step "9. submission/verify-submission.sh on the package"
 verify() { # <tgz> [extra args] — starts its own fork like pkg
@@ -746,6 +795,20 @@ set -e
 grep -q "MANUAL REVIEW REQUIRED" "${WORKDIR}/verify-ctrl.out" || fail "expected MANUAL REVIEW REQUIRED"
 if grep -q "^VERIFIED:" "${WORKDIR}/verify-ctrl.out"; then fail "a contract sender must not give a plain VERIFIED"; fi
 echo "  contract sender: automatic checks pass, manual review required (exit 3)"
+set +e
+verify "${PKG_FEED}" --allow-test-fork >"${WORKDIR}/verify-feed.out" 2>&1
+feed_rc=$?
+set -e
+[ "${feed_rc}" -eq 3 ] || { cat "${WORKDIR}/verify-feed.out" >&2; fail "expected exit code 3 (manual review) for an EOA that fed value, got ${feed_rc}"; }
+grep -q "MANUAL REVIEW REQUIRED" "${WORKDIR}/verify-feed.out" || fail "expected MANUAL REVIEW REQUIRED for the EOA-funding case"
+echo "  EOA funding: automatic checks pass, manual review required (exit 3)"
+# Negative: a manifest that hides the EOA funding does not match a fresh run.
+mkdir -p "${WORKDIR}/tamper-feed"
+tar -xzf "${PKG_FEED}" -C "${WORKDIR}/tamper-feed"
+jq '.eoa_funding = []' "${WORKDIR}/tamper-feed/case-feed/manifest.json" >"${WORKDIR}/m.json" && mv "${WORKDIR}/m.json" "${WORKDIR}/tamper-feed/case-feed/manifest.json"
+tar -czf "${WORKDIR}/tamper-feed.tgz" -C "${WORKDIR}/tamper-feed" case-feed
+expect_fail "verify-submission rejects a manifest that hides the EOA funding" verify "${WORKDIR}/tamper-feed.tgz" --allow-test-fork
+grep -q "FAIL eoa_funding" "${WORKDIR}/neg.out" || fail "expected the eoa_funding mismatch"
 
 # ---------------------------------------------------------------- 10. verify.sh
 step "10. submission/verify.sh: apply the package on the latest archived state"
