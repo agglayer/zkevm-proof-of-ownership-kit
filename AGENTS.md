@@ -89,7 +89,17 @@ plain and step-by-step.
   is refused before signing; refuses bridgeAsset to
   a network other than 0 and of a token native to the chain (origin network = the bridge's `networkID()`); `BRIDGE_ADDRESS` is a test-only override), `validate-recovery.sh` (offline check of a case's `recovery.json`; its schema
   lives there), `list-impersonated.sh` (derives senders from receipts and verifies a case's
-  `signatures.json`).
+  `signatures.json`), `certificate-to-move.sh` (Polygon side, not part of a
+  submission: from an agglayer exit certificate of aggkit's `exit_certificate` tool, writes the
+  `move.sh` that replays its bridge exits in order, one per block, so the fork ends at the state after
+  the certificate; the generated script checks `getRoot()` against `prev_local_exit_root` before any
+  transaction, each exit's deposit count, and the final `getRoot()` against `new_local_exit_root`. Senders: a `Transfer`'s `dest_address`, a `Message`'s
+  `token_info.origin_token_address`, with their own funds; `--fund <address>` makes the impersonated
+  bridge give that sender each exit's amount first (ETH transfer or wrapped-token mint — transactions,
+  not cheat codes, so it runs in the sandbox); `--metadata` gives the Messages' raw metadata, checked
+  against the certificate's hash. Every certificate field is pattern-checked before it is written
+  into the script; a field with whitespace or a control character is refused, and the exits read must
+  be the certificate's, in order).
 - `ownership-proof/` — `message-template.txt` (the fixed proof message, bound to the case by the
   case hash), `case-hash.sh` (the case hash: sha256 of the sha256 lines of
   `recovery.json` and `move.sh`), `sign-message.sh` (EIP-191 signing via hardware wallet / keystore /
@@ -124,9 +134,25 @@ plain and step-by-step.
   no `..`), checks the manifest sha256s, re-runs the case on a fresh fork through `helpers/generate.sh`
   (recovery.json, impersonated senders, signatures) and compares outputs, balances, nonce,
   fork block and senders with `manifest.json` (not tx hashes/gas). The packaged `move.sh`
-  runs in the sandbox (see the invariants). `SUBMIT.md` says what the stakeholder sends back to Polygon (the `.tgz`, plus the email) and what is in it.
-- `test/e2e/` — end-to-end test (geth `--dev` in Docker + `setup/fork.sh` + a whole case through
-  `prepare-submission.sh`), run by `.github/workflows/e2e.yml`.
+  runs in the sandbox (see the invariants). `verify.sh <tgz>` (Polygon side) runs `verify-submission.sh`,
+  then takes the highest-height complete run under `<STATE_URI>/<STATE_NETWORK_ID>/` (default
+  `gs://polygonlabs-zkevm-prod-let-archive/kit-runs` and `1`: aggkit `exit_certificate` archive layout,
+  `<10-digit height>/`, `<path>.zst` objects, `archive-manifest.json` with size/sha256, but never aggkit's
+  own `runs/`: a run with `info.tool` `exit_certificate` is refused; `STATE_URI` gs:// via gcloud or a
+  local dir; a run without manifest stops it unless `--skip-incomplete-runs`), loads its Anvil dump
+  (`STATE_FILE`, default `metadata/anvil-state.json`; none with `--no-previous-state`, only for an empty
+  network folder) into the fork
+  (`setup/fork.sh` `LOAD_STATE`), re-runs the case with `generate.sh` (`STATE_OUT`,
+  `DEPOSIT_COUNTS_OUT` → `build-recovery.sh`; its senders, signers and `eoa_funding` must equal the
+  package's manifest) and writes `recovery-verify.json` (recovery.json +
+  per-output `deposit_count` + top-level `metadata.case_hash`) and the new `anvil-state-<first 8 bytes
+  of the case hash>.json`. `--upload` stores them as run `<latest + 1>` (manifest last, write-once:
+  gcloud `--if-generation-match=0`); without it nothing is uploaded. `generate.sh` prints how long
+  the fork took to come up. `SUBMIT.md` says what the stakeholder sends back to Polygon (the `.tgz`, plus the email) and what is in it.
+- `test/e2e/` — end-to-end tests, run by `.github/workflows/e2e.yml`: `run.sh` (geth `--dev` in
+  Docker + `setup/fork.sh` + a whole case through `prepare-submission.sh`) and
+  `certificate-to-move.sh` (anvil in Docker + `MockBridge.sol` + `setup/fork.sh`: a small certificate
+  through `recovery-tx/certificate-to-move.sh` and `recovery-tx/run.sh`).
 
 Fork-state verification lives inside `setup/fork.sh` (it refuses to start unless the RPC's
 latest block is the halt block); there is no separate verifier for it.
@@ -230,7 +256,9 @@ ADDRESS=0x... NONCE=<nonce> ./ownership-proof/sign-message.sh cases/<case-id>/si
 ## Testing
 
 `test/e2e/run.sh` is an end-to-end test (needs Docker, `cast`, `forge`) that CI runs on every PR
-(`.github/workflows/e2e.yml`); run it after touching any script. Besides it, verify changes with:
+(`.github/workflows/e2e.yml`); run it after touching any script. `test/e2e/certificate-to-move.sh`
+is the one of `recovery-tx/certificate-to-move.sh` (same needs, same workflow); run it after touching
+that script, `recovery-tx/run.sh`, the sandbox or `setup/fork.sh`. Besides them, verify changes with:
 
 ```bash
 shellcheck $(git ls-files '*.sh')
@@ -276,6 +304,7 @@ export RPC_URL=http://127.0.0.1:8611 ETH_RPC_URL=http://127.0.0.1:8611
 |                                `fork.sh` behavior or output                                |                                                                           `README.md` (Running the shadow-fork), `submission/SUBMIT.md` fork-logs item                                                                           |
 |                       `recovery-tx/impersonate-and-move.template.sh`                       |                                                                                          `cases/_template/move.sh` (keep them in sync)                                                                                           |
 |            `recovery.json` fields (`validate-recovery.sh`, `build-recovery.sh`)            |                             `build-recovery.sh` and `validate-recovery.sh` (keep in sync), `cases/_template/README.md` step 2, `README.md`, `submission/SUBMIT.md`, `AGENTS.md` Repository Structure                             |
-| `submission/prepare-submission.sh` / `verify-submission.sh` / `helpers/*` checks or output |                                                      `submission/SUBMIT.md` (contents table), `cases/_template/README.md` step 5, `test/e2e/run.sh` steps 8-9, `AGENTS.md`                                                       |
+| `submission/prepare-submission.sh` / `verify-submission.sh` / `helpers/*` checks or output |                                                      `submission/SUBMIT.md` (contents table), `cases/_template/README.md` step 5, `test/e2e/run.sh` steps 8-10, `AGENTS.md`                                                       |
+|                 `recovery-tx/certificate-to-move.sh` options or generated script                 |                                                   `README.md` (appendix section), `test/e2e/certificate-to-move.sh`, `test/e2e/README.md`, `AGENTS.md` Repository Structure                                                    |
 |                              Files added/removed/implemented                               |                                                                                       `README.md` layout, `AGENTS.md` Repository Structure                                                                                       |
 |                                  What stakeholders submit                                  |                                                           `submission/SUBMIT.md`, `cases/_template/README.md` step 5, `submission/helpers/` (package layout, manifest)                                                           |

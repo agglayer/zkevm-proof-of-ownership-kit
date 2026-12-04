@@ -53,8 +53,10 @@ zkevm-proof-of-ownership-kit/
 │   ├── run.sh                          # runs a case's move.sh against the fork, in a sandbox container
 │   ├── build-recovery.sh               # builds recovery.json from the BridgeEvents of tx hashes
 │   ├── validate-recovery.sh            # checks a case's recovery.json (offline, jq only)
-│   └── list-impersonated.sh            # derives impersonated addresses from tx receipts,
-│                                          # cross-checks them against a case's signatures.json
+│   ├── list-impersonated.sh            # derives impersonated addresses from tx receipts,
+│   │                                      # cross-checks them against a case's signatures.json
+│   └── certificate-to-move.sh          # (Polygon side) writes the move.sh that replays the bridge
+│                                          # exits of an agglayer certificate on the fork
 ├── ownership-proof/
 │   ├── message-template.txt            # fixed message format, for consistent signatures
 │   ├── case-hash.sh                    # hash of recovery.json + move.sh that goes into the message
@@ -73,12 +75,14 @@ zkevm-proof-of-ownership-kit/
 │   ├── prepare-submission.sh           # THE script to run: checks your case on a fresh fork,
 │   │                                     # builds the .tgz and tells you where to send it
 │   ├── verify-submission.sh            # verifies a .tgz (what Polygon runs; you can too before sending)
+│   ├── verify.sh                       # Polygon side: verify-submission.sh, then applies the case on
+│   │                                     # the latest archived state (recovery-verify.json, new state)
 │   ├── helpers/                        # called by prepare-submission.sh, no need to run them
 │   │   ├── generate.sh                 # runs a case on the fork, writes or checks recovery.json
 │   │   │                                 # and signatures.json fit together (writes manifest.json, run.log)
 │   │   └── package.sh                  # packs generate.sh's output into the .tgz
 │   └── SUBMIT.md                       # what to submit (the .tgz) and what is in it
-└── test/e2e/                           # end-to-end test (geth + fork + a case), run in CI
+└── test/e2e/                           # end-to-end tests (a chain + fork + a case / a certificate), run in CI
 ```
 
 ## Who needs a signature
@@ -284,6 +288,37 @@ the `.tgz` safely, checks the file hashes in `manifest.json`, re-runs `move.sh` 
 (same sandbox), checks that it gives exactly `recovery.json`, derives the impersonated addresses, verifies
 every signature and compares all of it with `manifest.json`.
 
+### `submission/verify.sh <tgz>` (Polygon side)
+
+Runs `verify-submission.sh`, then applies the case on top of the recoveries already processed. It
+takes the run with the highest height in the kit's archive (`STATE_URI`, default
+`gs://polygonlabs-zkevm-prod-let-archive/kit-runs`, runs at `<STATE_URI>/<STATE_NETWORK_ID>/<height>/`,
+`STATE_NETWORK_ID` default `1`: the layout of aggkit's `exit_certificate` archive, but apart from its
+`runs/`, so that `--upload` never takes the height of a delta certificate; a run archived by aggkit is
+refused) and its
+Anvil state dump (`STATE_FILE`, default `metadata/anvil-state.json`, which the exit tool stores
+among its metadata files; checked against the run's `archive-manifest.json`). It re-runs the case on a
+fork that loads that state (`move.sh` must still give exactly `recovery.json`, with the same senders,
+signers and EOA funding as the package) and writes, to
+`--out-dir` (default `verify-out/<case-id>`):
+
+- `recovery-verify.json` — `recovery.json` with the `deposit_count` of each output on that state,
+  plus `"metadata": {"case_hash": ...}` (the case hash the signatures cover);
+- `anvil-state-<id>.json` — the state after `move.sh`, for the next case once archived; `<id>` is
+  the first 8 bytes of the case hash (16 hex chars).
+
+The very first submission has no previous state: with an empty network folder, pass
+`--no-previous-state` (refused if it holds anything). `--upload` stores the result as
+the next run (`<latest height + 1>`, 1 for the first) in the same layout — `<STATE_FILE>.zst` and
+`recovery-verify.json.zst` next to it, then `archive-manifest.json` last (with `case_id`,
+`case_hash`, `previous_run`) — write-once: an existing run is never overwritten. Without
+`--upload` nothing is uploaded. An upload that dies half-way leaves a run without
+`archive-manifest.json`, which stops later runs; `--skip-incomplete-runs` steps over it (the
+latest complete run is used, the new one goes after the incomplete one).
+
+It needs `gcloud` (read access to the bucket; object create for `--upload`), `zstd`, `xxd`, `gzip`
+and `perl`. Exit codes as `verify-submission.sh`.
+
 ### Running the shadow-fork by hand (optional)
 
 You don't need this to submit. Do it only to try your `move.sh` first with `recovery-tx/run.sh`.
@@ -311,6 +346,51 @@ copy the console by hand. A submission must use the official RPC, `https://zkevm
 unset): `prepare-submission.sh` and `verify-submission.sh` refuse another `L2_RPC_URL` or a `FORK_BLOCK`
 unless you pass `--allow-test-fork`, and a package made that way is not valid for a real submission (and
 its log, which is not masked, may contain your RPC URL).
+
+### `recovery-tx/certificate-to-move.sh` (Polygon side)
+
+You don't need this to submit. Polygon uses it to bring a fork to the state after an agglayer
+certificate (those written by aggkit's `exit_certificate` tool: `exit-certificate-signed.json` /
+`exit-certificate-full.json`), so that the bridges of a case's `move.sh` then get the deposit counts
+they would get after that certificate.
+
+```bash
+./recovery-tx/certificate-to-move.sh exit-certificate-signed.json > move.sh
+./recovery-tx/run.sh move.sh
+```
+
+The generated `move.sh` replays every bridge exit of the certificate, in the certificate's order and
+one per block, and fails unless the bridge starts at the certificate's `prev_local_exit_root`
+(`getRoot()`, checked before any transaction), each exit gets the next deposit count and the bridge
+ends with the certificate's `new_local_exit_root`. It runs in the same sandbox as any other
+`move.sh`: only transactions from impersonated accounts, no state cheat codes.
+
+|                    Exit                     |                             Who sends it                             |                                           With which funds                                           |
+| :-----------------------------------------: | :------------------------------------------------------------------: | :--------------------------------------------------------------------------------------------------: |
+|                 `Transfer`                  |           the exit's `dest_address` (the holder on the L2)           | its own: ETH as the value, a wrapped token is burned, a token of the L2 itself is approved and locked |
+|                  `Message`                  | the exit's `token_info.origin_token_address` (who sent the message)  |                               its own ETH, if the message carries any                                |
+| any exit of an address given with `--fund`  |                               the same                               |      the bridge gives it the exit's amount first (ETH of its reserve, or a mint of the wrapped token) |
+
+- `--fund <address>` (repeatable) is for a sender that does not hold the funds on the L2, such as the
+  `exitAddress` of the tool's SC-locked exits (the funds stay in the contracts). Without it such an
+  exit fails. It is not possible for a token of the L2 itself (the bridge cannot mint it).
+- `--metadata <file>` gives the raw metadata of the `Message` exits (the certificate only has its
+  hash): the tool's `step-g-new-local-exit-root.json`, or a JSON array of 0x-hex strings, aligned
+  with the certificate's `bridge_exits`. A `Message` without it, or whose metadata does not hash to
+  the certificate's value, is refused.
+- `BRIDGE_ADDRESS` overrides the bridge (default: the zkEVM bridge).
+- The fork must be at the state right before the certificate (its `getRoot()` is the certificate's
+  `prev_local_exit_root`). A certificate field with whitespace or a control character is refused, and
+  nothing is written. The certificate's
+  `imported_bridge_exits` are not read. ETH is taken to be the L2's gas token.
+- **With `submission/verify.sh`**: `verify.sh` runs each case on the latest archived Anvil state
+  (`metadata/anvil-state.json` of the latest run). For the run of a certificate that no case's
+  `move.sh` produced (the initial one), that state is the fork after this replay: dump it with
+  `anvil_dumpState` (as `submission/helpers/generate.sh` does for `STATE_OUT`) and store it as that
+  run's `metadata/anvil-state.json`. The cases verified afterwards then get the deposit counts that
+  follow the certificate's exits.
+- It sends one transaction per block and waits for each: a large certificate needs a higher
+  `SANDBOX_TIMEOUT` (see `recovery-tx/run.sh`).
 
 ## Support
 

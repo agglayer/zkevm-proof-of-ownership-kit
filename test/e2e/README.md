@@ -38,6 +38,20 @@
    them with `manifest.json`. The `eoa_funding` package ends with exit code 3 (manual review), and a
    manifest that hides it is refused.
 
+10. runs `submission/verify.sh` with `STATE_URI` pointing at a local archive of two runs (the plain
+    fork, and the fork after two more deposits) in the `exit_certificate` layout (`zstd` objects,
+    `archive-manifest.json`): it must pick the latest run, write `recovery-verify.json` (the packaged
+    `recovery.json` with deposit counts moved by 2 and the case hash) and an `anvil-state-<first 8 bytes of the case hash>.json` that loads
+    back with the deposits and funds of `move.sh`. An incomplete latest run (no manifest) and a dump that
+    differs from its manifest are refused, and so are a run archived by aggkit (`info.tool`
+    `exit_certificate`) and a package whose `move.sh` impersonates a contract only on the archived state
+    (its senders differ from the package's). Then, on an empty archive: `--no-previous-state --upload`
+    stores run 1 (state and `recovery-verify.json` under `metadata/`, manifest with the case), the next
+    package with `--upload` loads it and stores run 2 (`previous_run` 1, deposit counts following);
+    `--no-previous-state` on a non-empty archive and an empty archive without it are refused. A run left
+    without manifest (an upload that died) stops the next `--upload`; `--skip-incomplete-runs` uses
+    run 2 and stores run 4.
+
 Negative cases: non-owner `execute` reverts; missing owner signature makes `list-impersonated.sh`
 fail; `sign-message.sh` rejects `--private-key`; a forged signature does not verify; `prepare-submission.sh`
 refuses a non-standard fork (another `L2_RPC_URL`, `FORK_BLOCK`) without `--allow-test-fork`, a `recovery.json` that
@@ -50,6 +64,33 @@ a file changed after packaging, a manifest that differs from a fresh run (nonce,
 Everything (containers, temp dirs, fork process) is removed on exit, also on failure. Nothing is
 written to the repo.
 
+## `certificate-to-move.sh`
+
+`test/e2e/certificate-to-move.sh` tests `recovery-tx/certificate-to-move.sh` on its own throwaway
+chain (anvil in Docker) with `MockBridge.sol`, a stand-in for the zkEVM bridge with the same exit
+tree:
+
+1. deploys the mock bridge, a wrapped token and a token of the L2 itself, funds the holders and makes
+   one bridge (so the certificate's exits start at the deposit count 1);
+2. writes a certificate with 7 exits — ETH, the wrapped token, the L2 token, a `Message` with ETH and
+   one without, and an ETH and a wrapped-token exit of an address that holds nothing (`--fund`) — and
+   computes the expected exit root itself, from the certificate's fields;
+3. generates `move.sh` (twice, with the raw metadata in the two accepted formats: same output) and
+   replays it with `recovery-tx/run.sh` on a fork: deposit counts 1..7, `getRoot()` equal to the
+   expected root, the holders' balances spent, the funded address back to nothing, the senders as
+   `list-impersonated.sh` sees them;
+4. dumps the fork's state (`anvil_dumpState`) and starts a fork that loads it (`LOAD_STATE`, as
+   `submission/verify.sh` does): it starts with the 8 deposits and the same exit root.
+
+Negative cases: a `Message` without its raw metadata, a metadata that does not hash to the
+certificate's value or is not aligned, `--fund` for a token of the L2, a field with shell code in it,
+a field (a `Transfer`'s metadata, a raw `--metadata` entry) with a newline that carries a fake exit
+(refused, nothing written); on the fork, an exit whose sender does not hold the funds (no `--fund`), a
+certificate with another `prev_local_exit_root` (fails before any transaction) or another
+`new_local_exit_root`, and a second replay on the same fork.
+
+Optional env: `ANVIL_IMAGE`, `CHAIN_PORT` (18555), `ANVIL_PORT` (18556), `E2E_WORKDIR`, `E2E_KEEP`.
+
 ## Run locally
 
 Linux only for now: the script uses GNU `tar --transform` and `sha256sum` (macOS needs `gtar` and `coreutils`).
@@ -58,6 +99,7 @@ Needs `docker` (daemon running), Foundry (`cast`, `forge`), `curl`, `jq`. From t
 
 ```bash
 test/e2e/run.sh
+test/e2e/certificate-to-move.sh
 ```
 
 Optional env: `GETH_IMAGE`, `GETH_PORT` (18545), `ANVIL_PORT` (18546), `E2E_WORKDIR` +
@@ -65,11 +107,11 @@ Optional env: `GETH_IMAGE`, `GETH_PORT` (18545), `ANVIL_PORT` (18546), `E2E_WORK
 
 ## CI
 
-`.github/workflows/e2e.yml` runs it on pull requests and pushes to `main`, and uploads `fork.log`
+`.github/workflows/e2e.yml` runs both on pull requests and pushes to `main`, and uploads `fork.log`
 and `geth.log` as an artifact if it fails.
 
 ## Extending
 
 New steps go before the final `E2E PASSED`. Variables available there: `PKG` (the `.tgz`), `PKG_DIR`
 (unpacked), `CASE_DIR`, `SIGS`, `VAULT`, `BRIDGE`, `OWNER`, `DEST`, `RPC_URL`, `WORKDIR`; helpers `step`, `fail`,
-`expect_fail`, `bridge_calls` / `write_move` (a `move.sh`), `pkg` (prepare-submission.sh) and `verify` (verify-submission.sh).
+`expect_fail`, `bridge_calls` / `write_move` (a `move.sh`), `pkg` (prepare-submission.sh), `verify` (verify-submission.sh), and `start_test_fork` / `stop_test_fork` / `vfy` (verify.sh).
