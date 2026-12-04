@@ -22,12 +22,12 @@ It walks you through three steps:
 
 1. **Spin up a shadow-fork** of zkEVM mainnet state, pinned to a known reference block (the kit
    starts it for you when you generate the submission).
-2. **Impersonate** whatever addresses are needed (the Smart Contract, its owner(s),
-   signers, etc.) on that fork to simulate the transactions that would move your locked
-   funds to a destination EOA you control.
+2. **Impersonate** whatever addresses are needed (the Smart Contract's owner(s),
+   signers, etc.) on that fork to simulate the transactions that move your locked
+   funds into the zkEVM bridge (`bridgeAsset` to Ethereum, `bridgeMessage`). Each bridge
+   call becomes one **output** of your `recovery.json`, generated from the `BridgeEvent`s.
 3. **Prove ownership** by signing a fixed message with the real key of every EOA that
-   was impersonated in step 2 (or that controls an impersonated contract) — including
-   the final destination EOA.
+   was impersonated in step 2 (or that controls an impersonated contract).
 
 Step 3 is the critical gate. Impersonating an address on a local fork does **not** prove
 you control it — anyone can impersonate any address on a fork they run themselves. The
@@ -48,12 +48,15 @@ zkevm-proof-of-ownership-kit/
 │   ├── fork.sh                        # spins up the shadow-fork against zkEVM mainnet state
 │   └── .env.example                   # RPC endpoint, Anvil port, block time, image overrides
 ├── recovery-tx/
-│   ├── impersonate-and-move.template.sh   # annotated template: impersonate the
-│   │                                        # relevant addresses and move funds to an EOA
+│   ├── impersonate-and-move.template.sh   # annotated template: impersonate the relevant
+│   │                                        # addresses and move the locked funds into the bridge
 │   ├── run.sh                          # runs a case's move.sh against the fork, in a sandbox container
+│   ├── build-recovery.sh               # builds recovery.json from the BridgeEvents of tx hashes
 │   ├── validate-recovery.sh            # checks a case's recovery.json (offline, jq only)
-│   └── list-impersonated.sh            # derives impersonated addresses from tx receipts,
-│                                          # cross-checks them against a case's signatures.json
+│   ├── list-impersonated.sh            # derives impersonated addresses from tx receipts,
+│   │                                      # cross-checks them against a case's signatures.json
+│   └── certificate-to-move.sh          # (Polygon side) writes the move.sh that replays the bridge
+│                                          # exits of an agglayer certificate on the fork
 ├── ownership-proof/
 │   ├── message-template.txt            # fixed message format, for consistent signatures
 │   ├── case-hash.sh                    # hash of recovery.json + move.sh that goes into the message
@@ -66,27 +69,28 @@ zkevm-proof-of-ownership-kit/
 │   ├── new-case.sh                     # copies _template/ to cases/<your-case-id>/
 │   └── _template/                      # the template new-case.sh copies
 │       ├── README.md                   # step-by-step walkthrough for your case
-│       ├── recovery.json               # which funds, from which contract, to which wallet
 │       ├── move.sh                     # your copy of the recovery-tx template, filled in
 │       └── signatures.json             # one {address, message, signature} entry per address
 ├── submission/
 │   ├── prepare-submission.sh           # THE script to run: checks your case on a fresh fork,
 │   │                                     # builds the .tgz and tells you where to send it
 │   ├── verify-submission.sh            # verifies a .tgz (what Polygon runs; you can too before sending)
+│   ├── verify.sh                       # Polygon side: verify-submission.sh, then applies the case on
+│   │                                     # the latest archived state (recovery-verify.json, new state)
 │   ├── helpers/                        # called by prepare-submission.sh, no need to run them
-│   │   ├── generate.sh                 # runs a case on the fork and checks move.sh, recovery.json
+│   │   ├── generate.sh                 # runs a case on the fork, writes or checks recovery.json
 │   │   │                                 # and signatures.json fit together (writes manifest.json, run.log)
 │   │   └── package.sh                  # packs generate.sh's output into the .tgz
 │   └── SUBMIT.md                       # what to submit (the .tgz) and what is in it
-└── test/e2e/                           # end-to-end test (geth + fork + a case), run in CI
+└── test/e2e/                           # end-to-end tests (a chain + fork + a case / a certificate), run in CI
 ```
 
 ## Who needs a signature
 
 Every EOA impersonated during the shadow-fork simulation — the owner(s)/signer(s)
-impersonated to authorize the fund movement — **and** the final destination EOA that
-receives the recovered funds. If your case involves multiple owners or a multisig, every
-impersonated signer needs to submit their own signature.
+impersonated to authorize the bridge calls. If your case involves multiple owners or a multisig,
+every impersonated signer needs to submit their own signature. The destination addresses of the
+outputs do not sign.
 
 A contract has no private key and cannot sign. If the simulation impersonates a
 contract that **controls** the funds (a multisig or owner contract, an admin...), its ownership is
@@ -94,10 +98,14 @@ proven by signatures from the EOA(s) that control it on-chain, together with an 
 control path in your submission. Nothing automatic can check that, so such a submission is **not**
 given a plain `VERIFIED`: `verify-submission.sh` ends with "MANUAL REVIEW REQUIRED" (exit code 3).
 
-You **cannot impersonate the locked contract itself** to send its funds (`cast send --from
-<locked_contract> ...`): that would move them with no signature at all, so `prepare-submission.sh`
-refuses it. The funds must move through the contract's own logic (e.g. a `withdraw` function), called by
-an EOA that signs.
+The same happens when an EOA feeds its own ETH or wrapped tokens into `move.sh` (its balance of them
+goes down; the manifest lists it in `eoa_funding`). Those balances already exit to that EOA through
+the first certificate, so the outputs must be paid with the contracts' funds, not with them (e.g. not
+by swapping your tokens for a pool's ETH and bridging it): explain why in the email.
+
+The bridge can be called by the locked contract (through its own logic, e.g. an `execute` function
+called by an EOA that signs) or by an EOA the funds were moved to first. If `move.sh` impersonates
+the locked contract itself, that is a contract sender like any other: no signature, manual review.
 
 ## Message format
 
@@ -105,13 +113,13 @@ Ownership is proven with a **plain fixed message**, signed via standard `persona
 (EIP-191), one signature per address:
 
 ```text
-I confirm ownership of <address> for zkEVM fund recovery — locked contract: <locked_contract> — destination: <destination> — case hash: <case_hash> — nonce: <nonce> — date: <date>
+I confirm ownership of <address> for zkEVM fund recovery — case hash: <case_hash> — nonce: <nonce> — date: <date>
 ```
 
-The message is **bound to your case**: it names the locked contract and the destination (from your
-`recovery.json`) and carries a *case hash* of `recovery.json` and `move.sh`. So a signature only counts
-for those exact files, and it cannot be reused in another case (for instance with a different
-destination). See [What a signature is bound to](#what-a-signature-is-bound-to).
+The message is **bound to your case**: it carries a *case hash* of `recovery.json` (every output you
+recover: locked contracts, destinations, amounts) and `move.sh`. So a signature only counts for those
+exact files, and it cannot be reused in another case (for instance with a different destination). See
+[What a signature is bound to](#what-a-signature-is-bound-to).
 
 Use `ownership-proof/sign-message.sh` to produce each signature — do not sign an ad-hoc
 message on your own, as it will not match what Polygon's verification step expects. It
@@ -121,8 +129,6 @@ line are refused.
 
 ### What a signature is bound to
 
-- **`<locked_contract>` and `<destination>`**: read from your `recovery.json`. **Check them in the
-  message before signing**: they say where the funds go.
 - **`<case_hash>`**: `sha256` of these two lines, the `sha256` of each file's exact bytes and its name:
 
   ```text
@@ -135,9 +141,9 @@ line are refused.
 
 **Any change to `recovery.json` or `move.sh` — even a space — invalidates every signature**, and
 `sign-message.sh`, `prepare-submission.sh` and the verifier say so. So: finish both files, **read `move.sh`
-(by signing you approve that script)**, and only then collect the signatures; if you change a file
-afterwards, empty `signatures.json` (`echo '[]' > cases/<id>/signatures.json`) and sign again with every
-address. Each signer should check the destination in the message before signing.
+and `recovery.json` (by signing you approve them; `recovery.json` says where the funds go)**, and only
+then collect the signatures; if you change a file afterwards, empty `signatures.json`
+(`echo '[]' > cases/<id>/signatures.json`) and sign again with every address.
 
 ### Choosing the NONCE
 
@@ -185,27 +191,29 @@ the last step does it.
    ```
 
    It copies [`cases/_template/`](cases/_template/README.md) to `cases/<your-case-id>/`
-   (`recovery.json`, `move.sh`, `signatures.json`, and a README with the details of each step).
+   (`move.sh`, `signatures.json`, and a README with the details of each step).
 
-2. **Write `recovery.json`.** The explicit statement of what you recover: the locked contract,
-   the funds (`"native"` or a token address, amounts in base units as strings) and the destination
-   wallet (an EOA you control). Check it with:
-
-   ```bash
-   ./recovery-tx/validate-recovery.sh cases/<your-case-id>/recovery.json
-   ```
-
-3. **Write `move.sh`.** The simulated recovery: the `cast` calls that impersonate the needed
-   addresses and move the funds to your destination. Start from the template that
+2. **Write `move.sh`.** The simulated recovery: the `cast` calls that impersonate the needed
+   addresses and move your locked funds into the zkEVM bridge — `bridgeAsset` to network `0`
+   (Ethereum) and/or `bridgeMessage`, one call per output. Start from the template that
    `new-case.sh` copied (annotated in
    [`recovery-tx/impersonate-and-move.template.sh`](recovery-tx/impersonate-and-move.template.sh)).
    It runs in a sandbox that only reaches the fork, so it must be self-contained and use
    `"${RPC_URL}"`.
 
+3. **Generate `recovery.json`.** Run step 5's command once: on a fresh fork it runs `move.sh` and
+   writes `cases/<your-case-id>/recovery.json` from its `BridgeEvent`s — `{"version": 1, "outputs":
+   [...], "origin_SC_funds": [...]}`, one output per bridge call with the `BridgeEvent` fields as aggkit names them (`leaf_type`: `"Transfer"`
+   for bridgeAsset, `"Message"` for bridgeMessage; `token_info` (`origin_network`, `origin_token_address`), `destination_network`,
+   `destination_address`, `amount`, `metadata`), and a second section, `origin_SC_funds`: each
+   contract that held the funds before `move.sh`, with the tokens it bridged out and the total of
+   each. **Check it**: it is what you
+   recover. To change it, change `move.sh`, delete `recovery.json` and run again.
+
 4. **Fill in `signatures.json`.** Once `recovery.json` and `move.sh` are **final** (the signed message
    carries a hash of both; if either changes, sign again), one signature for **every address `move.sh`
-   impersonates that is an EOA, plus your destination wallet** (see
-   [Who needs a signature](#who-needs-a-signature)), all with the same nonce:
+   impersonates that is an EOA** (see [Who needs a signature](#who-needs-a-signature)), all with the
+   same nonce:
 
    ```bash
    ADDRESS=0x... NONCE=<one-nonce-for-the-whole-case> \
@@ -237,7 +245,7 @@ the last step does it.
    ```
 
    It unpacks the `.tgz`, checks the file hashes in `manifest.json`, starts a fresh fork,
-   re-runs the packaged `move.sh` in the sandbox, checks it against the packaged `recovery.json`,
+   re-runs the packaged `move.sh` in the sandbox, checks that it gives exactly the packaged `recovery.json`,
    derives the impersonated addresses, verifies every signature in `signatures.json` and compares
    all of it with `manifest.json`. It ends with `VERIFIED: ...` and exit code 0; any problem prints
    a `FAIL: ...` line saying what does not match. Only send the file if it says `VERIFIED`.
@@ -249,17 +257,20 @@ the last step does it.
 
 ### `submission/prepare-submission.sh`
 
-1. **Checks your case**: `recovery.json` is valid, `move.sh` has no template placeholders left,
-   and `signatures.json` exists (an empty one is created if not, and the run then lists who must sign).
+1. **Checks your case**: `move.sh` has no template placeholders left, `recovery.json` is valid if
+   it exists, and `signatures.json` exists (an empty one is created if not, and the run then lists
+   who must sign).
 2. **Starts a fresh shadow-fork** (`setup/fork.sh`, pinned to the halt block) and **runs
    `move.sh` on it inside a sandbox container** (`recovery-tx/run.sh`: Foundry image plus `jq`
    and `curl`, no internet, no access to your machine, only the fork reachable). Then, through
    `submission/helpers/generate.sh`, it:
-   - checks that the funds declared in `recovery.json` really moved from the locked contract to
-     the destination (gas paid by the destination is added back);
+   - builds the outputs from the `BridgeEvent`s of `move.sh` (`recovery-tx/build-recovery.sh`), checks that the
+     bridge really took those amounts (per token, the bridge's balance grew — or the wrapped token's
+     supply shrank — by exactly what was bridged), and writes them to `recovery.json` if the case has
+     none yet, or requires the case's `recovery.json` to be identical;
    - works out which EOAs sent transactions (the impersonated ones) and requires a valid
-     signature in `signatures.json` for each of them and for the destination;
-   - writes `manifest.json` (tx hashes, addresses, nonce, balances before/after, sha256 of each
+     signature in `signatures.json` for each of them;
+   - writes `manifest.json` (tx hashes, addresses, nonce, outputs, sha256 of each
      file) and `run.log` next to copies of `recovery.json`, `move.sh`, `signatures.json` and
      `fork.log`.
 
@@ -274,8 +285,39 @@ Options: `--output-dir <dir>`,
 
 What Polygon runs on receiving a submission, and what you run in step 6 before sending it. It unpacks
 the `.tgz` safely, checks the file hashes in `manifest.json`, re-runs `move.sh` on a fresh fork
-(same sandbox), checks it against `recovery.json`, derives the impersonated addresses, verifies
+(same sandbox), checks that it gives exactly `recovery.json`, derives the impersonated addresses, verifies
 every signature and compares all of it with `manifest.json`.
+
+### `submission/verify.sh <tgz>` (Polygon side)
+
+Runs `verify-submission.sh`, then applies the case on top of the recoveries already processed. It
+takes the run with the highest height in the kit's archive (`STATE_URI`, default
+`gs://polygonlabs-zkevm-prod-let-archive/kit-runs`, runs at `<STATE_URI>/<STATE_NETWORK_ID>/<height>/`,
+`STATE_NETWORK_ID` default `1`: the layout of aggkit's `exit_certificate` archive, but apart from its
+`runs/`, so that `--upload` never takes the height of a delta certificate; a run archived by aggkit is
+refused) and its
+Anvil state dump (`STATE_FILE`, default `metadata/anvil-state.json`, which the exit tool stores
+among its metadata files; checked against the run's `archive-manifest.json`). It re-runs the case on a
+fork that loads that state (`move.sh` must still give exactly `recovery.json`, with the same senders,
+signers and EOA funding as the package) and writes, to
+`--out-dir` (default `verify-out/<case-id>`):
+
+- `recovery-verify.json` — `recovery.json` with the `deposit_count` of each output on that state,
+  plus `"metadata": {"case_hash": ...}` (the case hash the signatures cover);
+- `anvil-state-<id>.json` — the state after `move.sh`, for the next case once archived; `<id>` is
+  the first 8 bytes of the case hash (16 hex chars).
+
+The very first submission has no previous state: with an empty network folder, pass
+`--no-previous-state` (refused if it holds anything). `--upload` stores the result as
+the next run (`<latest height + 1>`, 1 for the first) in the same layout — `<STATE_FILE>.zst` and
+`recovery-verify.json.zst` next to it, then `archive-manifest.json` last (with `case_id`,
+`case_hash`, `previous_run`) — write-once: an existing run is never overwritten. Without
+`--upload` nothing is uploaded. An upload that dies half-way leaves a run without
+`archive-manifest.json`, which stops later runs; `--skip-incomplete-runs` steps over it (the
+latest complete run is used, the new one goes after the incomplete one).
+
+It needs `gcloud` (read access to the bucket; object create for `--upload`), `zstd`, `xxd`, `gzip`
+and `perl`. Exit codes as `verify-submission.sh`.
 
 ### Running the shadow-fork by hand (optional)
 
@@ -304,6 +346,51 @@ copy the console by hand. A submission must use the official RPC, `https://zkevm
 unset): `prepare-submission.sh` and `verify-submission.sh` refuse another `L2_RPC_URL` or a `FORK_BLOCK`
 unless you pass `--allow-test-fork`, and a package made that way is not valid for a real submission (and
 its log, which is not masked, may contain your RPC URL).
+
+### `recovery-tx/certificate-to-move.sh` (Polygon side)
+
+You don't need this to submit. Polygon uses it to bring a fork to the state after an agglayer
+certificate (those written by aggkit's `exit_certificate` tool: `exit-certificate-signed.json` /
+`exit-certificate-full.json`), so that the bridges of a case's `move.sh` then get the deposit counts
+they would get after that certificate.
+
+```bash
+./recovery-tx/certificate-to-move.sh exit-certificate-signed.json > move.sh
+./recovery-tx/run.sh move.sh
+```
+
+The generated `move.sh` replays every bridge exit of the certificate, in the certificate's order and
+one per block, and fails unless the bridge starts at the certificate's `prev_local_exit_root`
+(`getRoot()`, checked before any transaction), each exit gets the next deposit count and the bridge
+ends with the certificate's `new_local_exit_root`. It runs in the same sandbox as any other
+`move.sh`: only transactions from impersonated accounts, no state cheat codes.
+
+|                    Exit                     |                             Who sends it                             |                                           With which funds                                           |
+| :-----------------------------------------: | :------------------------------------------------------------------: | :--------------------------------------------------------------------------------------------------: |
+|                 `Transfer`                  |           the exit's `dest_address` (the holder on the L2)           | its own: ETH as the value, a wrapped token is burned, a token of the L2 itself is approved and locked |
+|                  `Message`                  | the exit's `token_info.origin_token_address` (who sent the message)  |                               its own ETH, if the message carries any                                |
+| any exit of an address given with `--fund`  |                               the same                               |      the bridge gives it the exit's amount first (ETH of its reserve, or a mint of the wrapped token) |
+
+- `--fund <address>` (repeatable) is for a sender that does not hold the funds on the L2, such as the
+  `exitAddress` of the tool's SC-locked exits (the funds stay in the contracts). Without it such an
+  exit fails. It is not possible for a token of the L2 itself (the bridge cannot mint it).
+- `--metadata <file>` gives the raw metadata of the `Message` exits (the certificate only has its
+  hash): the tool's `step-g-new-local-exit-root.json`, or a JSON array of 0x-hex strings, aligned
+  with the certificate's `bridge_exits`. A `Message` without it, or whose metadata does not hash to
+  the certificate's value, is refused.
+- `BRIDGE_ADDRESS` overrides the bridge (default: the zkEVM bridge).
+- The fork must be at the state right before the certificate (its `getRoot()` is the certificate's
+  `prev_local_exit_root`). A certificate field with whitespace or a control character is refused, and
+  nothing is written. The certificate's
+  `imported_bridge_exits` are not read. ETH is taken to be the L2's gas token.
+- **With `submission/verify.sh`**: `verify.sh` runs each case on the latest archived Anvil state
+  (`metadata/anvil-state.json` of the latest run). For the run of a certificate that no case's
+  `move.sh` produced (the initial one), that state is the fork after this replay: dump it with
+  `anvil_dumpState` (as `submission/helpers/generate.sh` does for `STATE_OUT`) and store it as that
+  run's `metadata/anvil-state.json`. The cases verified afterwards then get the deposit counts that
+  follow the certificate's exits.
+- It sends one transaction per block and waits for each: a large certificate needs a higher
+  `SANDBOX_TIMEOUT` (see `recovery-tx/run.sh`).
 
 ## Support
 
