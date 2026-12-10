@@ -296,7 +296,11 @@ the tool's `options.archiveURI`, default `gs://polygonlabs-zkevm-prod-let-archiv
 `<STATE_URI>/<STATE_NETWORK_ID>/<height>/`, `STATE_NETWORK_ID` default `1`, one run per certificate
 height) and its Anvil state dump (`STATE_FILE`, default `metafiles/anvil-state.json`, where the
 tool's `--step upload` stores the `anvil-state.json` of `options.archiveMetaFiles`; checked against
-the run's `archive-manifest.json`). It re-runs the case on a
+the run's `archive-manifest.json`). `--state <uri>` gives the state to start
+from instead: the URI of its object in a run, e.g.
+`gs://polygonlabs-zkevm-prod-let-archive/kit-runs/1/0000001261/metafiles/anvil-state.json.zst` (or a
+local path with the same layout); it must be listed in that run's `archive-manifest.json`, which
+checks its size and sha256. It re-runs the case on a
 fork that loads that state (`move.sh` must still give exactly `recovery.json`, with the same senders,
 signers and EOA funding as the package) and writes, to
 `--out-dir` (default `verify-out/<case-id>`):

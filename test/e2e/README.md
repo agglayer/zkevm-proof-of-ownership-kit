@@ -46,7 +46,10 @@
     back with the deposits and funds of `move.sh`. An incomplete latest run (no manifest) and a dump that
     differs from its manifest are refused. The state `verify.sh` wrote, archived as run 3, is where the
     next package starts (deposit counts following). A run left without manifest (an upload that died)
-    stops `verify.sh`; `--skip-incomplete-runs` uses the run before it. A package whose `move.sh`
+    stops `verify.sh`; `--skip-incomplete-runs` uses the run before it. `--state` with run 2's object
+    starts from run 2 instead of the latest (deposit counts following run 2); an object the run's
+    manifest does not list, a URI without a height folder and `--state` with `--no-previous-state` are
+    refused. A package whose `move.sh`
     impersonates a contract only on the archived state (its senders differ from the package's) is
     refused. On an empty archive `--no-previous-state` runs on the plain fork and writes nothing to the
     archive; an empty archive without it and `--no-previous-state` on an archive with runs are

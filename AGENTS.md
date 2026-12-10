@@ -141,7 +141,8 @@ plain and step-by-step.
   objects, `archive-manifest.json` with size/sha256; `STATE_URI` gs:// via gcloud or a local dir; a run
   without manifest stops it unless `--skip-incomplete-runs`), loads its Anvil dump (`STATE_FILE`,
   default `metafiles/anvil-state.json`, the tool's `options.archiveMetaFiles` entry; none with
-  `--no-previous-state`, only for an empty network folder) into the fork
+  `--no-previous-state`, only for an empty network folder; `--state <run>/<object>` names the state
+  instead of the latest run's, still checked against that run's manifest) into the fork
   (`setup/fork.sh` `LOAD_STATE`), re-runs the case with `generate.sh` (`STATE_OUT`,
   `DEPOSIT_COUNTS_OUT` → `build-recovery.sh`; its senders, signers and `eoa_funding` must equal the
   package's manifest) and writes `recovery-verify.json` (recovery.json +

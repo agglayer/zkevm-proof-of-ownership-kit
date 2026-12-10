@@ -918,6 +918,22 @@ grep -q "^APPLIED ON THE LATEST STATE (height 3) — MANUAL REVIEW REQUIRED" "${
 [ ! -f "${ARCHIVE}/0000000004/archive-manifest.json" ] || fail "the incomplete run 4 must be left as it is"
 rm -rf "${ARCHIVE}/0000000004"
 echo "  --skip-incomplete-runs: run 4 (incomplete) skipped, run 3 used"
+# --state: a given state instead of the latest run's (run 2, before the main case): the token
+# package gets the deposit counts that follow run 2.
+vfy "${PKG_TOKENS}" "${WORKDIR}/vfy-state" --state "${ARCHIVE}/0000000002/metafiles/anvil-state.json.zst" --allow-test-fork \
+    >"${WORKDIR}/vfy-state.out" 2>&1 || { cat "${WORKDIR}/vfy-state.out" >&2; fail "verify.sh --state failed"; }
+grep -q "^VERIFIED AND APPLIED ON THE GIVEN STATE (height 2)" "${WORKDIR}/vfy-state.out" || { cat "${WORKDIR}/vfy-state.out" >&2; fail "expected the given state (height 2)"; }
+jq -e --argjson d "$((D0 + 2))" '[.outputs[].deposit_count] == [$d, $d + 1]' "${WORKDIR}/vfy-state/recovery-verify.json" >/dev/null \
+    || { cat "${WORKDIR}/vfy-state/recovery-verify.json" >&2; fail "--state: unexpected deposit counts"; }
+expect_fail "verify.sh refuses a --state object its run's manifest does not list" \
+    vfy "${PKG_TOKENS}" "${WORKDIR}/vfy-neg" --state "${ARCHIVE}/0000000002/metafiles/other.json.zst" --allow-test-fork
+grep -q "archive-manifest.json does not list it" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the unlisted-object message"; }
+expect_fail "verify.sh refuses --state without a height folder" \
+    vfy "${PKG_TOKENS}" "${WORKDIR}/vfy-neg" --state "${WORKDIR}/state.json" --allow-test-fork
+grep -q "the run a folder named by a 10-digit height" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the --state format message"; }
+expect_fail "verify.sh refuses --state with --no-previous-state" \
+    vfy "${PKG_TOKENS}" "${WORKDIR}/vfy-neg" --state "${ARCHIVE}/0000000002/metafiles/anvil-state.json.zst" --no-previous-state --allow-test-fork
+echo "  --state: the given run's state is used (deposit counts $((D0 + 2)), $((D0 + 3))); bad URIs refused"
 
 # Negative: a move.sh that branches on the state. On a fresh fork (the package) the owner makes the
 # vault bridge; on the archived state (more deposits) it impersonates the vault itself, a contract,
