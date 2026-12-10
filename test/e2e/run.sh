@@ -813,7 +813,8 @@ grep -q "FAIL eoa_funding" "${WORKDIR}/neg.out" || fail "expected the eoa_fundin
 # ---------------------------------------------------------------- 10. verify.sh
 step "10. submission/verify.sh: apply the package on the latest archived state"
 # A local archive with the layout of aggkit's exit_certificate one: <base>/<network>/<height>/
-# with archive-manifest.json and the state dump stored zstd-compressed. Run 1 is the plain fork,
+# with archive-manifest.json (info.tool "exit_certificate") and the state dump stored
+# zstd-compressed among the meta files (metafiles/anvil-state.json). Run 1 is the plain fork,
 # run 2 (the latest) the fork after two more deposits, so the deposit counts move by 2.
 # STATE_URI is the base; the runs are under its network folder (1, verify.sh's default).
 ARCHIVE_BASE="${WORKDIR}/archive"
@@ -829,17 +830,18 @@ stop_test_fork() {
     wait "${fork_pid}" 2>/dev/null || true
     fork_pid=""
 }
-archive_run() { # <height>: dump the running fork into ${ARCHIVE}/<height>/metadata/
+archive_run() { # <height>: dump the running fork into ${ARCHIVE}/<height>/metafiles/
     local dir hex
     dir="${ARCHIVE}/$(printf '%010d' "$1")"
-    mkdir -p "${dir}/metadata"
+    mkdir -p "${dir}/metafiles"
     hex="$(cast rpc anvil_dumpState --rpc-url "${RPC_URL}" | jq -r .)"
     printf '%s' "${hex#0x}" | xxd -r -p | gzip -dc >"${WORKDIR}/state.json"
-    zstd -q -f "${WORKDIR}/state.json" -o "${dir}/metadata/anvil-state.json.zst"
+    zstd -q -f "${WORKDIR}/state.json" -o "${dir}/metafiles/anvil-state.json.zst"
     jq -n --arg sha "$(sha256_file "${WORKDIR}/state.json")" --argjson size "$(wc -c <"${WORKDIR}/state.json" | tr -d ' ')" \
-        --argjson osize "$(wc -c <"${dir}/metadata/anvil-state.json.zst" | tr -d ' ')" \
-        '{version: 1, compression: "zstd", files: [{path: "metadata/anvil-state.json", size: $size, sha256: $sha,
-          object: "metadata/anvil-state.json.zst", objectSize: $osize, objectCrc32c: 0}]}' >"${dir}/archive-manifest.json"
+        --argjson osize "$(wc -c <"${dir}/metafiles/anvil-state.json.zst" | tr -d ' ')" --argjson h "$1" \
+        '{version: 1, compression: "zstd", info: {tool: "exit_certificate", height: ($h | tostring)},
+          files: [{path: "metafiles/anvil-state.json", size: $size, sha256: $sha,
+          object: "metafiles/anvil-state.json.zst", objectSize: $osize, objectCrc32c: 0}]}' >"${dir}/archive-manifest.json"
 }
 sha256_file() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'; }
 deposit_count() { cast call "${BRIDGE}" "depositCount()(uint32)" --rpc-url "${RPC_URL}"; }
@@ -885,7 +887,7 @@ mkdir -p "${ARCHIVE}/0000000003"
 expect_fail "verify.sh refuses an incomplete latest run" vfy "${PKG}" "${WORKDIR}/vfy-neg" --allow-test-fork
 grep -q "the run is incomplete" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the incomplete-run message"; }
 cp "${ARCHIVE}/0000000002/archive-manifest.json" "${ARCHIVE}/0000000003/"
-cp -r "${ARCHIVE}/0000000001/metadata" "${ARCHIVE}/0000000003/"
+cp -r "${ARCHIVE}/0000000001/metafiles" "${ARCHIVE}/0000000003/"
 expect_fail "verify.sh refuses a state dump that differs from its manifest" vfy "${PKG}" "${WORKDIR}/vfy-neg" --allow-test-fork
 grep -q "differs from archive-manifest.json" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the manifest mismatch message"; }
 # Chained: archive the state verify.sh wrote as run 3, then the next case (the token package)
@@ -900,14 +902,22 @@ grep -q "^VERIFIED AND APPLIED ON THE LATEST STATE (height 3)" "${WORKDIR}/vfy-t
 jq -e --argjson d "$((D0 + 4))" '[.outputs[].deposit_count] == [$d, $d + 1]' "${WORKDIR}/vfy-tokens/recovery-verify.json" >/dev/null \
     || { cat "${WORKDIR}/vfy-tokens/recovery-verify.json" >&2; fail "unexpected deposit counts for the chained case"; }
 echo "  chained: the next case starts from the archived state (deposit counts $((D0 + 4)), $((D0 + 5)))"
-# Negative: a run archived by aggkit's exit_certificate tool (STATE_URI pointing at aggkit's archive):
-# the kit never reads nor uploads there.
-mkdir -p "${ARCHIVE}/0000000004"
-jq '.info = {tool: "exit_certificate", newLocalExitRoot: "0x00"}' "${ARCHIVE}/0000000003/archive-manifest.json" >"${ARCHIVE}/0000000004/archive-manifest.json"
-cp -r "${ARCHIVE}/0000000003/metadata" "${ARCHIVE}/0000000004/"
-expect_fail "verify.sh refuses aggkit's archive" vfy "${PKG}" "${WORKDIR}/vfy-neg" --allow-test-fork
-grep -q "archived by aggkit's exit_certificate tool" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the aggkit-archive message"; }
+# An upload that died half-way: run 4 has objects but no archive-manifest.json. verify.sh stops on
+# it; --skip-incomplete-runs steps over it and uses run 3. (The contract-sender package: vault2
+# still holds its funds on run 3. Exit 3: manual review.)
+mkdir -p "${ARCHIVE}/0000000004/metafiles"
+cp "${ARCHIVE}/0000000003/metafiles/anvil-state.json.zst" "${ARCHIVE}/0000000004/metafiles/"
+expect_fail "verify.sh stops on an incomplete run" vfy "${PKG_CTRL}" "${WORKDIR}/vfy-skip" --allow-test-fork
+grep -q "with --skip-incomplete-runs" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the --skip-incomplete-runs hint"; }
+set +e
+vfy "${PKG_CTRL}" "${WORKDIR}/vfy-skip" --skip-incomplete-runs --allow-test-fork >"${WORKDIR}/vfy-skip.out" 2>&1
+skip_rc=$?
+set -e
+[ "${skip_rc}" -eq 3 ] || { cat "${WORKDIR}/vfy-skip.out" >&2; fail "verify.sh --skip-incomplete-runs: expected exit 3, got ${skip_rc}"; }
+grep -q "^APPLIED ON THE LATEST STATE (height 3) — MANUAL REVIEW REQUIRED" "${WORKDIR}/vfy-skip.out" || { cat "${WORKDIR}/vfy-skip.out" >&2; fail "expected run 3 (run 4 skipped)"; }
+[ ! -f "${ARCHIVE}/0000000004/archive-manifest.json" ] || fail "the incomplete run 4 must be left as it is"
 rm -rf "${ARCHIVE}/0000000004"
+echo "  --skip-incomplete-runs: run 4 (incomplete) skipped, run 3 used"
 
 # Negative: a move.sh that branches on the state. On a fresh fork (the package) the owner makes the
 # vault bridge; on the archived state (more deposits) it impersonates the vault itself, a contract,
@@ -938,59 +948,27 @@ expect_fail "verify.sh refuses a move.sh that impersonates a contract only on th
 { grep -q "FAIL contract_senders" "${WORKDIR}/neg.out" && grep -q "does not behave on the latest state as in the package" "${WORKDIR}/neg.out"; } \
     || { cat "${WORKDIR}/neg.out" >&2; fail "expected the step-3 sender mismatch"; }
 echo "  a move.sh that changes its senders on the latest state is refused"
-# --no-previous-state and --upload: the first submission on an empty archive stores run 1, the
-# next one loads it and stores run 2.
+# --no-previous-state: the first submission of all, on an empty archive, runs on the plain fork.
 EMPTY_BASE="${WORKDIR}/archive-empty"
-EMPTY="${EMPTY_BASE}/1"
-mkdir -p "${EMPTY}"
-vfy_up() { # <tgz> <out dir> [extra args]: verify.sh on the archive EMPTY, with --upload
+mkdir -p "${EMPTY_BASE}/1"
+vfy_empty() { # <tgz> <out dir> [extra args]: verify.sh on the archive EMPTY_BASE
     local f="$1" o="$2"
     shift 2
-    STATE_URI="${EMPTY_BASE}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" --upload "$@" </dev/null
+    STATE_URI="${EMPTY_BASE}" fork_env "${repo_root}/submission/verify.sh" "${f}" --out-dir "${o}" "$@" </dev/null
 }
 expect_fail "verify.sh refuses an empty archive without --no-previous-state" \
-    vfy_up "${PKG}" "${WORKDIR}/vfy-up0" --allow-test-fork
+    vfy_empty "${PKG}" "${WORKDIR}/vfy-first" --allow-test-fork
 grep -q "run again with --no-previous-state" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the --no-previous-state hint"; }
-[ -z "$(ls -A "${EMPTY}")" ] || fail "a refused verify.sh must not store anything"
-vfy_up "${PKG}" "${WORKDIR}/vfy-up1" --no-previous-state --allow-test-fork >"${WORKDIR}/vfy-up1.out" 2>&1 \
-    || { cat "${WORKDIR}/vfy-up1.out" >&2; fail "verify.sh --no-previous-state --upload failed"; }
-grep -q "^VERIFIED AND APPLIED ON THE PLAIN FORK (first submission)" "${WORKDIR}/vfy-up1.out" || { cat "${WORKDIR}/vfy-up1.out" >&2; fail "expected the plain fork"; }
-for f in archive-manifest.json metadata/anvil-state.json.zst metadata/recovery-verify.json.zst; do
-    [ -f "${EMPTY}/0000000001/${f}" ] || fail "run 1 lacks ${f}"
-done
-jq -e --arg h "$("${repo_root}/ownership-proof/case-hash.sh" "${CASE_DIR}")" \
-    '.version == 1 and .compression == "zstd" and .info.case_hash == $h and .info.previous_run == ""
-     and ([.files[].path] == ["metadata/anvil-state.json", "metadata/recovery-verify.json"])' \
-    "${EMPTY}/0000000001/archive-manifest.json" >/dev/null || { cat "${EMPTY}/0000000001/archive-manifest.json" >&2; fail "unexpected run 1 manifest"; }
-zstd -q -d -c "${EMPTY}/0000000001/metadata/recovery-verify.json.zst" | jq -e --argjson d "${D0}" '[.outputs[].deposit_count] == [$d, $d + 1]' >/dev/null \
-    || fail "run 1: unexpected deposit counts (plain fork)"
-echo "  --no-previous-state --upload: run 1 stored from the plain fork"
+vfy_empty "${PKG}" "${WORKDIR}/vfy-first" --no-previous-state --allow-test-fork >"${WORKDIR}/vfy-first.out" 2>&1 \
+    || { cat "${WORKDIR}/vfy-first.out" >&2; fail "verify.sh --no-previous-state failed"; }
+grep -q "^VERIFIED AND APPLIED ON THE PLAIN FORK (first submission)" "${WORKDIR}/vfy-first.out" || { cat "${WORKDIR}/vfy-first.out" >&2; fail "expected the plain fork"; }
+jq -e --argjson d "${D0}" '[.outputs[].deposit_count] == [$d, $d + 1]' "${WORKDIR}/vfy-first/recovery-verify.json" >/dev/null \
+    || fail "--no-previous-state: unexpected deposit counts (plain fork)"
+[ -z "$(ls -A "${EMPTY_BASE}/1")" ] || fail "verify.sh must not write into the archive"
 expect_fail "verify.sh refuses --no-previous-state on an archive with runs" \
-    vfy_up "${PKG_TOKENS}" "${WORKDIR}/vfy-up2" --no-previous-state --allow-test-fork
+    vfy "${PKG}" "${WORKDIR}/vfy-neg" --no-previous-state --allow-test-fork
 grep -q "only for the first submission" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the first-submission message"; }
-vfy_up "${PKG_TOKENS}" "${WORKDIR}/vfy-up2" --allow-test-fork >"${WORKDIR}/vfy-up2.out" 2>&1 \
-    || { cat "${WORKDIR}/vfy-up2.out" >&2; fail "verify.sh --upload on run 1 failed"; }
-grep -q "^VERIFIED AND APPLIED ON THE LATEST STATE (height 1)" "${WORKDIR}/vfy-up2.out" || { cat "${WORKDIR}/vfy-up2.out" >&2; fail "expected run 1"; }
-jq -e '.info.previous_run == "1"' "${EMPTY}/0000000002/archive-manifest.json" >/dev/null || fail "run 2 does not chain on run 1"
-zstd -q -d -c "${EMPTY}/0000000002/metadata/recovery-verify.json.zst" | jq -e --argjson d "$((D0 + 2))" '[.outputs[].deposit_count] == [$d, $d + 1]' >/dev/null \
-    || fail "run 2: unexpected deposit counts"
-echo "  --upload: run 2 loads run 1 and is stored next to it"
-# An upload that died half-way: run 3 has objects but no archive-manifest.json. Later runs stop on
-# it; --skip-incomplete-runs uses run 2 and stores run 4.
-mkdir -p "${EMPTY}/0000000003/metadata"
-cp "${EMPTY}/0000000002/metadata/anvil-state.json.zst" "${EMPTY}/0000000003/metadata/"
-# (The contract-sender package: vault2 still holds its funds on run 2. Exit 3: manual review.)
-expect_fail "verify.sh stops on an incomplete run" vfy_up "${PKG_CTRL}" "${WORKDIR}/vfy-up3" --allow-test-fork
-grep -q "with --skip-incomplete-runs" "${WORKDIR}/neg.out" || { cat "${WORKDIR}/neg.out" >&2; fail "expected the --skip-incomplete-runs hint"; }
-set +e
-vfy_up "${PKG_CTRL}" "${WORKDIR}/vfy-up3" --skip-incomplete-runs --allow-test-fork >"${WORKDIR}/vfy-up3.out" 2>&1
-up3_rc=$?
-set -e
-[ "${up3_rc}" -eq 3 ] || { cat "${WORKDIR}/vfy-up3.out" >&2; fail "verify.sh --skip-incomplete-runs: expected exit 3, got ${up3_rc}"; }
-grep -q "^APPLIED ON THE LATEST STATE (height 2) — MANUAL REVIEW REQUIRED" "${WORKDIR}/vfy-up3.out" || { cat "${WORKDIR}/vfy-up3.out" >&2; fail "expected run 2 (run 3 skipped)"; }
-jq -e '.info.previous_run == "2"' "${EMPTY}/0000000004/archive-manifest.json" >/dev/null || fail "run 4 does not chain on run 2"
-[ ! -f "${EMPTY}/0000000003/archive-manifest.json" ] || fail "the incomplete run 3 must be left as it is"
-echo "  --skip-incomplete-runs: run 3 (incomplete) skipped, run 4 chains on run 2"
+echo "  --no-previous-state: the first submission runs on the plain fork; refused once runs exist"
 
 # Negative: a file changed after packaging (hash mismatch), a manifest that lies about the
 # nonce (hashes fine), and a path-traversal entry.
