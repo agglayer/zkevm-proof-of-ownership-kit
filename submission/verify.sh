@@ -6,13 +6,13 @@
 #   1. runs submission/verify-submission.sh on (a private copy of) the .tgz: the package, its
 #      files, signatures and manifest, on a fresh fork. Exit 3 there (manual review required)
 #      carries on and is returned at the end;
-#   2. finds the latest state: in the kit's archive (STATE_URI), the run folder with the highest
-#      height under <STATE_URI>/<STATE_NETWORK_ID>/ (the layout of aggkit's exit_certificate
-#      archive: <height> zero-padded to 10 digits, files stored zstd-compressed as <path>.zst and
-#      listed in archive-manifest.json), and downloads its Anvil state dump (STATE_FILE), checked
-#      against the manifest (size and sha256). The kit's runs are kept apart from aggkit's: a run
-#      archived by aggkit (info.tool "exit_certificate") is refused, so --upload never takes the
-#      height of a delta certificate. The first submission of all has no previous state: then the
+#   2. finds the state to start from: the one given with --state, or else the latest one: in the
+#      archive of aggkit's exit_certificate tool (STATE_URI), the
+#      run folder with the highest height under <STATE_URI>/<STATE_NETWORK_ID>/ (<height>
+#      zero-padded to 10 digits: the certificate's height; files stored zstd-compressed as
+#      <path>.zst and listed in archive-manifest.json), and downloads its Anvil state dump
+#      (STATE_FILE, which the exit tool archives among its meta files), checked against the
+#      manifest (size and sha256). The first submission of all has no previous state: then the
 #      network folder must be empty and --no-previous-state given (the plain fork is used);
 #   3. runs the case again (submission/helpers/generate.sh) on a fork that loads that state:
 #      move.sh must still give exactly the packaged recovery.json, with valid signatures, and the
@@ -26,46 +26,46 @@
 #        anvil-state-<id>.json the state after move.sh (Anvil dump, JSON): the state the next
 #                              case starts from, once archived. <id> is the first 8 bytes of the
 #                              case hash (16 hex chars).
-#   5. with --upload, stores them in the archive as the next run, <latest height + 1> (1 for the
-#      first), in the same layout: <STATE_FILE>.zst (the new state) and recovery-verify.json.zst
-#      next to it,
-#      then archive-manifest.json last (version 1, zstd; per file size, sha256, object size and
-#      CRC32C; info: case_id, case_hash, previous_run...). Write-once: an existing run is never
-#      overwritten. Without --upload nothing is uploaded. An upload that dies half-way leaves a run
-#      without archive-manifest.json: later runs stop on it, unless --skip-incomplete-runs says to
-#      step over it (it stays, unused; the next run takes the height after it).
+#   Nothing is uploaded: both files are inputs of the exit tool's delta certificate, and its
+#   --step upload archives them with that certificate's run (options.archiveMetaFiles), which is
+#   where the next case starts from. A run without archive-manifest.json (an upload still going
+#   on, or one that died) stops verify.sh, unless --skip-incomplete-runs says to step over it.
 #   Exit code 0 = verified, 1 = not, 3 = verified but MANUAL REVIEW IS REQUIRED (see
 #   verify-submission.sh).
 #
 # Requires: docker (with its daemon running), cast (Foundry), jq, curl, bc, tar, zstd, xxd, gzip,
-# perl, and gcloud (authenticated, with read access to the bucket, and object create for --upload)
-# for a gs:// STATE_URI.
+# perl, and gcloud (authenticated, with read access to the bucket) for a gs:// STATE_URI.
 #
 # Usage (from the repo root):
-#   submission/verify.sh <submission.tgz> [--out-dir <dir>] [--no-previous-state] [--upload]
+#   submission/verify.sh <submission.tgz> [--out-dir <dir>] [--state <uri>] [--no-previous-state]
 #                        [--skip-incomplete-runs] [--allow-test-fork]
 #
 # Options:
 #   --out-dir <dir>       where to write recovery-verify.json and anvil-state-<id>.json (default:
 #                         verify-out/<case-id>). Existing files there are overwritten.
+#   --state <uri>         the Anvil state to start from, instead of the latest run's: the URI of
+#                         its object in a run, gs://<bucket>/<prefix>/.../<10-digit height>/<object>
+#                         (e.g. .../kit-runs/1/0000001261/metafiles/anvil-state.json.zst), or a local
+#                         path with the same layout. It must be listed in that run's
+#                         archive-manifest.json (as object or path), which checks its size and sha256.
+#                         Not with --no-previous-state nor --skip-incomplete-runs
 #   --no-previous-state   the first submission: the archive must hold no run yet, and the case
 #                         runs on the plain fork
-#   --upload              store the result in the archive as the next run (step 5)
-#   --skip-incomplete-runs step over runs without archive-manifest.json (an --upload that died
-#                         half-way: check that no verify.sh is still uploading it) and use the
+#   --skip-incomplete-runs step over runs without archive-manifest.json (an upload that died
+#                         half-way: check that no exit tool is still uploading it) and use the
 #                         latest complete run
 #   --allow-test-fork     TESTING ONLY: see verify-submission.sh
 #
 # Env overrides:
-#   STATE_URI         the kit's archive: gs://<bucket>/<prefix>, or a local directory with the same
-#                     layout (default gs://polygonlabs-zkevm-prod-let-archive/kit-runs: next to
-#                     aggkit's runs/, never inside it)
+#   STATE_URI         the exit tool's archive base (its options.archiveURI): gs://<bucket>/<prefix>,
+#                     or a local directory with the same layout (default
+#                     gs://polygonlabs-zkevm-prod-let-archive/kit-runs)
 #   STATE_NETWORK_ID  the network folder between STATE_URI and the heights (default 1, zkEVM's
 #                     network ID, as aggkit's <archiveURI>/<networkID>/<height>; empty: runs are
 #                     <STATE_URI>/<height>/)
 #   STATE_FILE        the state dump's path in a run, as listed in archive-manifest.json (default
-#                     metadata/anvil-state.json: the exit_certificate tool stores it among its
-#                     metadata files)
+#                     metafiles/anvil-state.json: where the exit tool's --step upload puts the
+#                     options.archiveMetaFiles entry anvil-state.json)
 #   RPC_URL, FORK_LOG and the settings of setup/fork.sh, as in verify-submission.sh
 set -euo pipefail
 
@@ -73,10 +73,10 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 STATE_URI="${STATE_URI:-gs://polygonlabs-zkevm-prod-let-archive/kit-runs}"
 STATE_NETWORK_ID="${STATE_NETWORK_ID-1}"
-STATE_FILE="${STATE_FILE:-metadata/anvil-state.json}"
+STATE_FILE="${STATE_FILE:-metafiles/anvil-state.json}"
 
 usage() {
-    echo "Usage: $0 <submission.tgz> [--out-dir <dir>] [--no-previous-state] [--upload] [--skip-incomplete-runs] [--allow-test-fork]" >&2
+    echo "Usage: $0 <submission.tgz> [--out-dir <dir>] [--state <uri>] [--no-previous-state] [--skip-incomplete-runs] [--allow-test-fork]" >&2
 }
 
 die() {
@@ -94,21 +94,22 @@ tgz=""
 out_dir=""
 gen_flags=""
 no_previous=0
-upload=0
 skip_incomplete=0
+state_uri=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
     --no-previous-state)
         no_previous=1
         shift
         ;;
-    --upload)
-        upload=1
-        shift
-        ;;
     --skip-incomplete-runs)
         skip_incomplete=1
         shift
+        ;;
+    --state)
+        [ "$#" -ge 2 ] || die "--state requires the URI of a state object."
+        state_uri="$2"
+        shift 2
         ;;
     --out-dir)
         [ "$#" -ge 2 ] || die "--out-dir requires a directory."
@@ -145,8 +146,22 @@ if [ -z "${tgz}" ]; then
 fi
 [ -f "${tgz}" ] || { echo "Error: ${tgz} not found." >&2; exit 1; }
 
-# The archive: gs:// through gcloud, anything else a local directory (file:// accepted).
+if [ -n "${state_uri}" ]; then
+    [ "${no_previous}" -eq 0 ] || die "--state and --no-previous-state exclude each other."
+    [ "${skip_incomplete}" -eq 0 ] || die "--state and --skip-incomplete-runs exclude each other."
+    # <run>/<object>: the run is the last folder named by a 10-digit height.
+    state_uri="${state_uri#file://}"
+    [[ "${state_uri}" =~ ^(.+)/([0-9]{10})/([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)$ && "/${BASH_REMATCH[3]}/" != */../* ]] \
+        || die "--state must be <run>/<object>, the run a folder named by a 10-digit height (e.g. gs://<bucket>/kit-runs/1/0000001261/metafiles/anvil-state.json.zst)."
+    state_run="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+    state_height="${BASH_REMATCH[2]}"
+    state_rel="${BASH_REMATCH[3]}"
+fi
+
+# The archive: gs:// through gcloud, anything else a local directory (file:// accepted). With
+# --state, the store is the one of that URI.
 state_base="${STATE_URI%/}"
+[ -z "${state_uri}" ] || state_base="${state_run}"
 case "${state_base}" in
 gs://*) store=gcs ;;
 *)
@@ -178,7 +193,7 @@ sha256_of() { ${sha256_cmd} "$1" | awk '{print $1}'; }
 size_of() { wc -c <"$1" | tr -d ' '; }
 
 # store_ls <prefix>: the names directly under it, one per line (nothing when the prefix does not
-# exist). store_get <object> <file>. store_put <file> <object>: write-once.
+# exist). store_get <object> <file>.
 store_ls() {
     if [ "${store}" = gcs ]; then
         local out
@@ -192,24 +207,6 @@ store_ls() {
         [ -d "$1" ] || return 0
         ls -1 "$1"
     fi
-}
-store_put() {
-    if [ "${store}" = gcs ]; then
-        gcloud storage cp --if-generation-match=0 "$1" "$2" >/dev/null
-    else
-        [ ! -e "$2" ] || return 1
-        mkdir -p "$(dirname "$2")"
-        cp "$1" "$2"
-    fi
-}
-# CRC32C of a file, as an unsigned integer (0 when gcloud, which computes it, is not installed;
-# only possible with a local archive).
-crc32c_of() {
-    local hex
-    command -v gcloud >/dev/null 2>&1 || { echo 0; return; }
-    hex="$(gcloud storage hash "$1" --hex --skip-md5 2>/dev/null | sed -n 's/^crc32c_hash: *//p')"
-    [[ "${hex}" =~ ^[0-9a-fA-F]{8}$ ]] || { echo 0; return; }
-    echo $((16#${hex}))
 }
 store_get() {
     if [ "${store}" = gcs ]; then
@@ -247,56 +244,68 @@ case_dir="${work_dir}/pkg/${case_id}"
 mkdir -p "${out_dir}"
 out_dir="$(cd "${out_dir}" && pwd)"
 
-# --- 2. The latest state -----------------------------------------------------------------------
+# --- 2. The state to start from ---------------------------------------------------------------
 
-network_base="${state_base}${STATE_NETWORK_ID:+/${STATE_NETWORK_ID}}"
-step "2. Fetching the latest state from ${network_base}"
-entries="$(store_ls "${network_base}")" || die "could not list ${network_base}."
-heights="$(printf '%s\n' "${entries}" | grep -E '^[0-9]{10}$' | sort -r || true)"
-# top: the highest height of any run (the next upload goes after it); height: the latest complete
-# run (with archive-manifest.json), the one the case runs on. Runs without a manifest are an upload
-# still going on or one that died: they stop us, unless --skip-incomplete-runs.
-top="$(printf '%s\n' "${heights}" | sed -n 1p)"
-height=""
 manifest="${work_dir}/archive-manifest.json"
-incomplete=""
-for h in ${heights}; do
-    if store_get "${network_base}/${h}/archive-manifest.json" "${manifest}" 2>/dev/null; then
-        height="${h}"
-        break
-    fi
-    [ "${skip_incomplete}" -eq 1 ] \
-        || die "${network_base}/${h} has no archive-manifest.json: the run is incomplete (still uploading?). If an earlier verify.sh --upload died there, run again with --skip-incomplete-runs."
-    incomplete="${incomplete} $((10#${h}))"
-done
-[ -z "${incomplete}" ] || echo "Skipping incomplete run(s) (no archive-manifest.json):${incomplete}"
 state_json=""
-if [ "${no_previous}" -eq 1 ]; then
-    [ -z "${height}" ] || die "--no-previous-state is only for the first submission, but ${network_base} already has runs (latest: height $((10#${height})))."
-    others="$(printf '%s\n' "${entries}" | grep -vE '^([0-9]{10})?$' || true)"
-    [ -z "${others}" ] || die "--no-previous-state needs an empty network folder, but ${network_base} holds: $(printf '%s' "${others}" | tr '\n' ' ')(is STATE_URI / STATE_NETWORK_ID right?)"
-    echo "No previous state (--no-previous-state, no run in the archive): the case runs on the plain fork."
+height=""
+if [ -n "${state_uri}" ]; then
+    step "2. Fetching the state given with --state (${state_uri})"
+    run_base="${state_run}"
+    height="${state_height}"
+    store_get "${run_base}/archive-manifest.json" "${manifest}" 2>/dev/null \
+        || die "${run_base} has no archive-manifest.json: not a complete run (is the --state URI right?)."
+    echo "Run: height $((10#${height})) (${run_base})"
+    entry_key="${state_rel}"
 else
-    [ -n "${height}" ] || die "no complete run folder (10-digit height) under ${network_base}. If this is the very first submission, run again with --no-previous-state."
-    run_base="${network_base}/${height}"
-    echo "Latest run: height $((10#${height})) (${run_base})"
+    network_base="${state_base}${STATE_NETWORK_ID:+/${STATE_NETWORK_ID}}"
+    step "2. Fetching the latest state from ${network_base}"
+    entries="$(store_ls "${network_base}")" || die "could not list ${network_base}."
+    heights="$(printf '%s\n' "${entries}" | grep -E '^[0-9]{10}$' | sort -r || true)"
+    # height: the latest complete run (with archive-manifest.json), the one the case runs on. Runs
+    # without a manifest are an upload still going on or one that died: they stop us, unless
+    # --skip-incomplete-runs.
+    incomplete=""
+    for h in ${heights}; do
+        if store_get "${network_base}/${h}/archive-manifest.json" "${manifest}" 2>/dev/null; then
+            height="${h}"
+            break
+        fi
+        [ "${skip_incomplete}" -eq 1 ] \
+            || die "${network_base}/${h} has no archive-manifest.json: the run is incomplete (still uploading?). If an earlier upload died there, run again with --skip-incomplete-runs."
+        incomplete="${incomplete} $((10#${h}))"
+    done
+    [ -z "${incomplete}" ] || echo "Skipping incomplete run(s) (no archive-manifest.json):${incomplete}"
+    if [ "${no_previous}" -eq 1 ]; then
+        [ -z "${height}" ] || die "--no-previous-state is only for the first submission, but ${network_base} already has runs (latest: height $((10#${height})))."
+        others="$(printf '%s\n' "${entries}" | grep -vE '^([0-9]{10})?$' || true)"
+        [ -z "${others}" ] || die "--no-previous-state needs an empty network folder, but ${network_base} holds: $(printf '%s' "${others}" | tr '\n' ' ')(is STATE_URI / STATE_NETWORK_ID right?)"
+        echo "No previous state (--no-previous-state, no run in the archive): the case runs on the plain fork."
+    else
+        [ -n "${height}" ] || die "no complete run folder (10-digit height) under ${network_base}. If this is the very first submission, run again with --no-previous-state."
+        run_base="${network_base}/${height}"
+        echo "Latest run: height $((10#${height})) (${run_base})"
+    fi
+    entry_key="${STATE_FILE}"
+fi
+if [ -n "${height}" ]; then
     jq -e '.version == 1 and .compression == "zstd" and (.files | type) == "array"' "${manifest}" >/dev/null 2>&1 \
         || die "unexpected archive-manifest.json in ${run_base} (expected version 1, zstd)."
-    [ "$(jq -r '.info.tool // ""' "${manifest}")" != "exit_certificate" ] \
-        || die "${run_base} was archived by aggkit's exit_certificate tool: STATE_URI points at aggkit's archive. The kit keeps its runs apart (default gs://polygonlabs-zkevm-prod-let-archive/kit-runs), so that --upload never takes the height of a delta certificate."
-    entry="$(jq -c --arg p "${STATE_FILE}" '[.files[] | select(.path == $p)] | if length == 1 then .[0] else null end' "${manifest}")"
-    [ "${entry}" != "null" ] || die "the run at ${run_base} has no ${STATE_FILE} (archive-manifest.json does not list it)."
+    # The manifest entry, by path (STATE_FILE) or, for --state, by object name too.
+    entry="$(jq -c --arg p "${entry_key}" '[.files[] | select(.path == $p or .object == $p)] | if length == 1 then .[0] else null end' "${manifest}")"
+    [ "${entry}" != "null" ] || die "the run at ${run_base} has no ${entry_key} (archive-manifest.json does not list it)."
+    state_path="$(jq -r '.path' <<<"${entry}")"
     object="$(jq -r '.object' <<<"${entry}")"
     want_size="$(jq -r '.size' <<<"${entry}")"
     want_sha="$(jq -r '.sha256' <<<"${entry}")"
     [[ "${object}" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && "/${object}/" != */../* ]] || die "unsafe object name in archive-manifest.json: ${object}"
-    [[ "${want_size}" =~ ^[0-9]+$ && "${want_sha}" =~ ^[0-9a-f]{64}$ ]] || die "bad size or sha256 for ${STATE_FILE} in archive-manifest.json."
+    [[ "${want_size}" =~ ^[0-9]+$ && "${want_sha}" =~ ^[0-9a-f]{64}$ ]] || die "bad size or sha256 for ${state_path} in archive-manifest.json."
     store_get "${run_base}/${object}" "${work_dir}/state.json.zst" || die "could not download ${run_base}/${object}."
     zstd -q -d -c "${work_dir}/state.json.zst" >"${work_dir}/state.json" || die "${run_base}/${object} is not valid zstd."
-    [ "$(size_of "${work_dir}/state.json")" = "${want_size}" ] || die "${STATE_FILE}: size differs from archive-manifest.json."
-    [ "$(sha256_of "${work_dir}/state.json")" = "${want_sha}" ] || die "${STATE_FILE}: sha256 differs from archive-manifest.json."
-    jq -e 'type == "object" and has("accounts")' "${work_dir}/state.json" >/dev/null 2>&1 || die "${STATE_FILE} is not an Anvil state dump."
-    echo "OK   ${STATE_FILE} (sha256 ${want_sha})"
+    [ "$(size_of "${work_dir}/state.json")" = "${want_size}" ] || die "${state_path}: size differs from archive-manifest.json."
+    [ "$(sha256_of "${work_dir}/state.json")" = "${want_sha}" ] || die "${state_path}: sha256 differs from archive-manifest.json."
+    jq -e 'type == "object" and has("accounts")' "${work_dir}/state.json" >/dev/null 2>&1 || die "${state_path} is not an Anvil state dump."
+    echo "OK   ${state_path} (sha256 ${want_sha})"
     state_json="${work_dir}/state.json"
 fi
 
@@ -345,42 +354,13 @@ cp "${work_dir}/state-after.json" "${out_dir}/${state_name}"
 echo "  recovery-verify.json  (deposit counts $(jq -r '[.outputs[].deposit_count] | map(tostring) | join(", ")' "${out_dir}/recovery-verify.json"); case hash ${case_hash})"
 echo "  ${state_name}  (the state after move.sh, sha256 $(sha256_of "${out_dir}/${state_name}"))"
 
-# --- 5. Store it in the archive (--upload) -----------------------------------------------------
-
-if [ "${upload}" -eq 1 ]; then
-    if [ -z "${top}" ]; then next=1; else next=$((10#${top} + 1)); fi
-    next_name="$(printf '%010d' "${next}")"
-    new_run="${network_base}/${next_name}"
-    step "5. Storing the result as run ${next} (${new_run})"
-    up="${work_dir}/upload"
-    mkdir -p "${up}"
-    files_json="[]"
-    meta_dir="$(dirname "${STATE_FILE}")"
-    [ "${meta_dir}" != "." ] || meta_dir=""
-    for pair in "${STATE_FILE}:${out_dir}/${state_name}" "${meta_dir:+${meta_dir}/}recovery-verify.json:${out_dir}/recovery-verify.json"; do
-        rel="${pair%%:*}"
-        src="${pair#*:}"
-        obj="${up}/$(printf '%s' "${rel}" | tr '/' '_').zst"
-        zstd -q -f "${src}" -o "${obj}"
-        files_json="$(jq -c --arg path "${rel}" --argjson size "$(size_of "${src}")" --arg sha "$(sha256_of "${src}")" \
-            --arg object "${rel}.zst" --argjson osize "$(size_of "${obj}")" --argjson crc "$(crc32c_of "${obj}")" \
-            '. + [{path: $path, size: $size, sha256: $sha, object: $object, objectSize: $osize, objectCrc32c: $crc}]' <<<"${files_json}")"
-        store_put "${obj}" "${new_run}/${rel}.zst" || die "could not store ${new_run}/${rel}.zst (does run ${next} exist already? the archive is write-once). ${new_run} is incomplete now: run verify.sh again with --upload --skip-incomplete-runs."
-        echo "OK   ${rel}.zst"
-    done
-    jq -n --argjson files "${files_json}" --arg case_id "${case_id}" --arg case_hash "${case_hash}" \
-        --arg prev "${height:+$((10#${height}))}" --arg commit "$(git -C "${repo_root}" rev-parse HEAD 2>/dev/null || echo unknown)" \
-        --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{version: 1, compression: "zstd",
-          info: {tool: "zkevm-proof-of-ownership-kit submission/verify.sh", toolVersion: $commit,
-                 case_id: $case_id, case_hash: $case_hash, previous_run: $prev, createdAt: $created},
-          files: $files}' >"${up}/archive-manifest.json"
-    store_put "${up}/archive-manifest.json" "${new_run}/archive-manifest.json" \
-        || die "could not store ${new_run}/archive-manifest.json. ${new_run} is incomplete now: run verify.sh again with --upload --skip-incomplete-runs."
-    echo "OK   archive-manifest.json (stored last: the run is complete)"
+if [ -z "${height}" ]; then
+    applied="ON THE PLAIN FORK (first submission)"
+elif [ -n "${state_uri}" ]; then
+    applied="ON THE GIVEN STATE (height $((10#${height})))"
+else
+    applied="ON THE LATEST STATE (height $((10#${height})))"
 fi
-
-if [ -z "${height}" ]; then applied="ON THE PLAIN FORK (first submission)"; else applied="ON THE LATEST STATE (height $((10#${height})))"; fi
 echo
 if [ "${verify_status}" -eq 3 ]; then
     echo "APPLIED ${applied} — MANUAL REVIEW REQUIRED: ${tgz##*/} (case ${case_id}); see step 1."

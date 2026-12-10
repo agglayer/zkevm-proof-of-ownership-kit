@@ -291,13 +291,16 @@ every signature and compares all of it with `manifest.json`.
 ### `submission/verify.sh <tgz>` (Polygon side)
 
 Runs `verify-submission.sh`, then applies the case on top of the recoveries already processed. It
-takes the run with the highest height in the kit's archive (`STATE_URI`, default
-`gs://polygonlabs-zkevm-prod-let-archive/kit-runs`, runs at `<STATE_URI>/<STATE_NETWORK_ID>/<height>/`,
-`STATE_NETWORK_ID` default `1`: the layout of aggkit's `exit_certificate` archive, but apart from its
-`runs/`, so that `--upload` never takes the height of a delta certificate; a run archived by aggkit is
-refused) and its
-Anvil state dump (`STATE_FILE`, default `metadata/anvil-state.json`, which the exit tool stores
-among its metadata files; checked against the run's `archive-manifest.json`). It re-runs the case on a
+takes the run with the highest height in the archive of aggkit's `exit_certificate` tool (`STATE_URI`,
+the tool's `options.archiveURI`, default `gs://polygonlabs-zkevm-prod-let-archive/kit-runs`; runs at
+`<STATE_URI>/<STATE_NETWORK_ID>/<height>/`, `STATE_NETWORK_ID` default `1`, one run per certificate
+height) and its Anvil state dump (`STATE_FILE`, default `metafiles/anvil-state.json`, where the
+tool's `--step upload` stores the `anvil-state.json` of `options.archiveMetaFiles`; checked against
+the run's `archive-manifest.json`). `--state <uri>` gives the state to start
+from instead: the URI of its object in a run, e.g.
+`gs://polygonlabs-zkevm-prod-let-archive/kit-runs/1/0000001261/metafiles/anvil-state.json.zst` (or a
+local path with the same layout); it must be listed in that run's `archive-manifest.json`, which
+checks its size and sha256. It re-runs the case on a
 fork that loads that state (`move.sh` must still give exactly `recovery.json`, with the same senders,
 signers and EOA funding as the package) and writes, to
 `--out-dir` (default `verify-out/<case-id>`):
@@ -308,16 +311,14 @@ signers and EOA funding as the package) and writes, to
   the first 8 bytes of the case hash (16 hex chars).
 
 The very first submission has no previous state: with an empty network folder, pass
-`--no-previous-state` (refused if it holds anything). `--upload` stores the result as
-the next run (`<latest height + 1>`, 1 for the first) in the same layout — `<STATE_FILE>.zst` and
-`recovery-verify.json.zst` next to it, then `archive-manifest.json` last (with `case_id`,
-`case_hash`, `previous_run`) — write-once: an existing run is never overwritten. Without
-`--upload` nothing is uploaded. An upload that dies half-way leaves a run without
-`archive-manifest.json`, which stops later runs; `--skip-incomplete-runs` steps over it (the
-latest complete run is used, the new one goes after the incomplete one).
+`--no-previous-state` (refused if it holds anything). `verify.sh` uploads nothing: both files are
+inputs of the delta certificate, and the exit tool's `--step upload` archives them with that
+certificate's run (list them in `options.archiveMetaFiles`, the state as `anvil-state.json`), which
+is the run the next case starts from. A run without `archive-manifest.json` (an upload still going
+on, or one that died) stops `verify.sh`; `--skip-incomplete-runs` steps over it and uses the latest
+complete run.
 
-It needs `gcloud` (read access to the bucket; object create for `--upload`), `zstd`, `xxd`, `gzip`
-and `perl`. Exit codes as `verify-submission.sh`.
+It needs `gcloud` (read access to the bucket), `zstd`, `xxd`, `gzip` and `perl`. Exit codes as `verify-submission.sh`.
 
 ### Running the shadow-fork by hand (optional)
 
@@ -384,10 +385,10 @@ ends with the certificate's `new_local_exit_root`. It runs in the same sandbox a
   nothing is written. The certificate's
   `imported_bridge_exits` are not read. ETH is taken to be the L2's gas token.
 - **With `submission/verify.sh`**: `verify.sh` runs each case on the latest archived Anvil state
-  (`metadata/anvil-state.json` of the latest run). For the run of a certificate that no case's
+  (`metafiles/anvil-state.json` of the latest run). For the run of a certificate that no case's
   `move.sh` produced (the initial one), that state is the fork after this replay: dump it with
-  `anvil_dumpState` (as `submission/helpers/generate.sh` does for `STATE_OUT`) and store it as that
-  run's `metadata/anvil-state.json`. The cases verified afterwards then get the deposit counts that
+  `anvil_dumpState` (as `submission/helpers/generate.sh` does for `STATE_OUT`) and archive it with
+  that run as the meta file `anvil-state.json` (`options.archiveMetaFiles`). The cases verified afterwards then get the deposit counts that
   follow the certificate's exits.
 - It sends one transaction per block and waits for each: a large certificate needs a higher
   `SANDBOX_TIMEOUT` (see `recovery-tx/run.sh`).
