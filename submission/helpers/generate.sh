@@ -221,7 +221,21 @@ fork_t0="$(now_ms)"
 ANVIL_PORT="${fork_port}" FORK_LOG="${FORK_LOG}" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
 fork_pid=$!
 fork_wait=0
+cache_shown=""
 until rpc_answers; do
+    # setup/fork.sh logs which fork cache it mounted. A state to load (LOAD_STATE) without a warm
+    # cache is fetched account by account from the RPC: say so before the long wait.
+    if [ -z "${cache_shown}" ] && grep -q '^Fork cache: ' "${FORK_LOG}" 2>/dev/null; then
+        cache_shown=1
+        grep '^Fork cache: ' "${FORK_LOG}" | tail -n 1
+        if [ -n "${LOAD_STATE:-}" ] && grep -q '^Fork cache: none' "${FORK_LOG}"; then
+            echo "WARNING: no fork cache, so Anvil fetches every account of ${LOAD_STATE##*/} from the RPC (3 requests"
+            echo "         each, ~12 accounts/s on the zkEVM RPC): a state with hundreds of thousands of accounts"
+            echo "         takes hours, and this script gives up after 300 s. Fill the cache once with"
+            echo "         setup/warm-cache.sh ${LOAD_STATE} (it reuses it for every later state that"
+            echo "         has the same accounts), then run this again."
+        fi
+    fi
     fork_wait=$((fork_wait + 1))
     if ! kill -0 "${fork_pid}" 2>/dev/null || [ "${fork_wait}" -ge 300 ]; then
         tail -n 20 "${FORK_LOG}" >&2 2>/dev/null || true
@@ -473,7 +487,16 @@ if [ -n "${STATE_OUT:-}" ]; then
         printf '%s' "${dump_hex#0x}" | xxd -r -p >"${STATE_OUT}"
     fi
     jq -e 'type == "object" and has("accounts")' "${STATE_OUT}" >/dev/null || die "the dumped state (${STATE_OUT}) is not an Anvil state."
-    echo "Wrote the fork's state after move.sh to ${STATE_OUT}"
+    # Keep only the state: the accounts, plus the head block (without its transactions) so the
+    # fork that loads it continues from the same block number. The blocks, transactions, receipts
+    # and per-block historical states of this run and of every earlier one are dropped: they are
+    # not needed to continue from this state, and they would grow with every case.
+    jq -c '.block.number as $head
+        | .blocks = ([(.blocks // [])[] | select(.header.number == $head) | .transactions = [] | .ommers = []] | .[-1:])
+        | .transactions = []
+        | .historical_states = null' "${STATE_OUT}" >"${STATE_OUT}.tmp" || die "could not crop the dumped state (${STATE_OUT})."
+    mv "${STATE_OUT}.tmp" "${STATE_OUT}"
+    echo "Wrote the fork's state after move.sh to ${STATE_OUT} (accounts and head block only)"
 fi
 
 # --- 6. Write the files --------------------------------------------------------------------------

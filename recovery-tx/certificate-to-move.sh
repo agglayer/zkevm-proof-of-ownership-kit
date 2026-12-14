@@ -268,8 +268,12 @@ send() {
     hash="$(cast send --async --unlocked --from "${from}" --value "${value}" --gas-limit "${GAS_LIMIT}" \
         --gas-price 0 --priority-gas-price 0 --rpc-url "${RPC_URL}" "${to}" "$@")" \
         || die "${what}: the fork refused the transaction from ${from} (does it hold the funds? see --fund in recovery-tx/certificate-to-move.sh)."
-    cast rpc evm_mine --rpc-url "${RPC_URL}" >/dev/null
+    # Auto-mine (setup/fork.sh's default) has already mined it; interval mining has not yet.
     receipt="$(cast rpc eth_getTransactionReceipt "${hash}" --rpc-url "${RPC_URL}")"
+    if [ "$(jq -r 'type' <<<"${receipt}")" != "object" ]; then
+        cast rpc evm_mine --rpc-url "${RPC_URL}" >/dev/null
+        receipt="$(cast rpc eth_getTransactionReceipt "${hash}" --rpc-url "${RPC_URL}")"
+    fi
     [ "$(jq -r '.status // empty' <<<"${receipt}")" = "0x1" ] \
         || die "${what}: the transaction ${hash} from ${from} failed (does it hold the funds? see --fund in recovery-tx/certificate-to-move.sh)."
 }

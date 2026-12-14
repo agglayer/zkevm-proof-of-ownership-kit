@@ -16,7 +16,11 @@
 #                --allow-test-fork, and then the package is not valid. The log is not masked: it
 #                prints the URL, which is why it must be the public one.
 #   ANVIL_PORT   Local port Anvil listens on (default: 8545)
-#   BLOCK_TIME   Anvil --block-time in seconds (default: 2)
+#   BLOCK_TIME   Anvil --block-time in seconds. 0 (the default) is auto-mine: every transaction is
+#                mined at once, in its own block, and no empty block is ever mined. Anvil keeps a
+#                full copy of the state for every block it mines (~0.4 GB each once a large
+#                LOAD_STATE is loaded), so interval mining (N > 0, which also mines empty blocks every
+#                N seconds) costs memory for nothing on a long run.
 #   ANVIL_IMAGE  Foundry Docker image Anvil runs from (default: ghcr.io/foundry-rs/foundry:v1.5.1)
 #   FORK_LOG     File the full output (this script's and Anvil's) is saved to, on top of
 #                being shown on screen (default: fork.log next to this script). It is
@@ -29,11 +33,20 @@
 #   LOAD_STATE   Polygon side (submission/verify.sh): an Anvil state dump (JSON, as written by
 #                anvil --dump-state / anvil_dumpState) loaded on top of the fork, e.g. the state
 #                after the recoveries already processed. Submitters do not set it.
+#   FORK_CACHE   Polygon side: Anvil's fork cache file for this fork (default:
+#                ~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json, if it exists). It is
+#                mounted read-only into the container. Loading a LOAD_STATE makes Anvil fetch every
+#                account of it from the RPC (3 requests each) unless it is in this cache, so a large
+#                state (the zkEVM exit state has ~700k accounts) only loads in seconds with a warm
+#                cache: fill it once with setup/warm-cache.sh <state>. Read-only because Anvil,
+#                when it stops, replaces the cache with only what that run fetched.
+#   FORK_CACHE_WRITE  Set to 1 by setup/warm-cache.sh only: mount the cache's folder read-write,
+#                so Anvil writes the cache when it stops.
 set -euo pipefail
 
 L2_RPC_URL="${L2_RPC_URL:-https://zkevm-rpc.com/}"
 ANVIL_PORT="${ANVIL_PORT:-8545}"
-BLOCK_TIME="${BLOCK_TIME:-2}"
+BLOCK_TIME="${BLOCK_TIME:-0}"
 ANVIL_IMAGE="${ANVIL_IMAGE:-ghcr.io/foundry-rs/foundry:v1.5.1}"
 FORK_LOG="${FORK_LOG:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fork.log}"
 
@@ -42,6 +55,10 @@ FORK_LOG="${FORK_LOG:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fork.log}"
 # match, rather than silently forking the wrong state.
 halt_block=33391890
 fork_block="${FORK_BLOCK:-${halt_block}}"
+if ! [[ "${BLOCK_TIME}" =~ ^[0-9]{1,6}$ ]]; then
+    echo "Error: BLOCK_TIME must be a whole number of seconds (0 = auto-mine), got: ${BLOCK_TIME}" >&2
+    exit 1
+fi
 if ! [[ "${fork_block}" =~ ^[0-9]{1,16}$ ]]; then
     echo "Error: FORK_BLOCK must be a decimal block number, got: ${fork_block}" >&2
     exit 1
@@ -120,8 +137,31 @@ if [ -n "${LOAD_STATE:-}" ]; then
     mount_args=(-v "${LOAD_STATE}:/anvil-state/state.json:ro")
 fi
 
-# Batch mining via --block-time (auto-mine would produce one block per tx), no block gas
-# cap so a single block can hold every pending tx, auto-impersonate so any account can
+# Anvil's fork cache (see FORK_CACHE above), at the path Anvil reads it from inside the container.
+hex_chain="$(curl -sS -X POST "${L2_RPC_URL}" -H 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' | jq -r '.result')"
+if [[ "${hex_chain}" =~ ^0x[0-9a-fA-F]{1,16}$ ]]; then
+    chain_id="$((16#${hex_chain#0x}))"
+    cache_in="/home/foundry/.foundry/cache/rpc/${chain_id}/${fork_block}"
+    cache_file="${FORK_CACHE:-${HOME}/.foundry/cache/rpc/${chain_id}/${fork_block}/storage.json}"
+    if [ "${FORK_CACHE_WRITE:-0}" = "1" ]; then
+        mkdir -p "$(dirname "${cache_file}")"
+        echo "Fork cache: $(dirname "${cache_file}") (read-write: Anvil writes storage.json there when it stops)"
+        mount_args+=(-v "$(cd "$(dirname "${cache_file}")" && pwd):${cache_in}")
+    elif [ -s "${cache_file}" ]; then
+        echo "Fork cache: ${cache_file} (read-only)"
+        mount_args+=(-v "$(cd "$(dirname "${cache_file}")" && pwd)/$(basename "${cache_file}"):${cache_in}/storage.json:ro")
+    else
+        echo "Fork cache: none (${cache_file} not found)"
+    fi
+else
+    echo "Warning: could not read eth_chainId from ${L2_RPC_URL}: the fork runs without a cache."
+fi
+mining_args=(--block-time "${BLOCK_TIME}")
+[ "${BLOCK_TIME}" != "0" ] || mining_args=()
+
+# Auto-mine by default (BLOCK_TIME, see above), no block gas cap so a single block can hold
+# every pending tx, auto-impersonate so any account can
 # send txs without a per-tx anvil_impersonateAccount call, and generous fork-backend
 # retries/timeout + no internal rate limiting since every cold storage slot is a
 # round-trip to the upstream RPC.
@@ -145,7 +185,7 @@ exec docker run --rm --init \
     --port 8545 \
     --fork-url "${fork_url}" \
     --fork-block-number "${fork_block}" \
-    --block-time "${BLOCK_TIME}" \
+    ${mining_args[@]+"${mining_args[@]}"} \
     --disable-block-gas-limit \
     --block-base-fee-per-gas 0 \
     --gas-price 0 \

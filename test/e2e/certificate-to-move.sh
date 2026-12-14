@@ -115,7 +115,7 @@ expect_fail() {
 fresh_fork() { # [<state dump to load>]
     stop_fork
     LOAD_STATE="${1:-}" L2_RPC_URL="${CHAIN_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" \
-        FORK_LOG="${FORK_LOG}" BLOCK_TIME=1 ANVIL_IMAGE="${ANVIL_IMAGE}" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
+        FORK_LOG="${FORK_LOG}" ANVIL_IMAGE="${ANVIL_IMAGE}" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
     fork_pid=$!
     if ! wait_rpc "${RPC_URL}" 120; then
         tail -n 30 "${FORK_LOG}" >&2 || true
