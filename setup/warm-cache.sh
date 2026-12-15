@@ -16,10 +16,10 @@
 #
 # Usage: setup/warm-cache.sh <anvil-state.json>
 #   Env: L2_RPC_URL, FORK_BLOCK, ANVIL_IMAGE (as setup/fork.sh), FORK_CACHE (the cache file to
-#   write, default ~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json), WARM_PORT (default
+#   write, named storage.json, default ~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json), WARM_PORT (default
 #   8645), WARM_PARALLEL (concurrent batches, default 32), WARM_BATCH (accounts per batch, default
 #   50).
-# Requires: docker, curl, jq, grep, split, xargs. Takes ~20 min for ~700k accounts.
+# Requires: docker, curl, jq, grep, split, xargs. Takes ~30 min for ~700k accounts.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,10 +52,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Account addresses of the dump: the keys of "accounts" ("0x<40 hex>":{"nonce":...). Storage keys
-# are 64 hex digits, so they do not match. grep, not jq: a dump can be several GB.
+# Account addresses of the dump: the keys of "accounts" ("0x<40 hex>": {...), compact or
+# pretty-printed. Storage keys are 64 hex digits and no other 40-hex string is followed by an
+# object, so nothing else matches. grep, not jq: a dump can be several GB.
 echo "Reading the accounts of ${state} ..."
-grep -oE '"0x[0-9a-fA-F]{40}":\{"nonce"' "${state}" | cut -c2-43 | sort -u >"${work}/accounts"
+grep -oE '"0x[0-9a-fA-F]{40}"[[:space:]]*:[[:space:]]*\{' "${state}" | cut -c2-43 | sort -u >"${work}/accounts"
 total="$(wc -l <"${work}/accounts" | tr -d ' ')"
 [ "${total}" -gt 0 ] || die "no account found in ${state}: is it an Anvil state dump?"
 echo "${total} accounts."
@@ -65,7 +66,7 @@ curl -s -m 2 -X POST "${url}" -H 'Content-Type: application/json' \
     && die "something already answers at ${url}: stop it, or set WARM_PORT."
 
 echo "Starting the fork on port ${port} with its cache folder writable (log: ${work}/fork.log) ..."
-FORK_CACHE_WRITE=1 ANVIL_PORT="${port}" FORK_LOG="${work}/fork.log" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
+LOAD_STATE='' FORK_CACHE_WRITE=1 ANVIL_PORT="${port}" FORK_LOG="${work}/fork.log" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
 fork_pid=$!
 wait_s=0
 until curl -s -m 2 -X POST "${url}" -H 'Content-Type: application/json' \
@@ -77,11 +78,17 @@ until curl -s -m 2 -X POST "${url}" -H 'Content-Type: application/json' \
     fi
     sleep 1
 done
-cache_line="$(grep '^Fork cache: ' "${work}/fork.log" | tail -n 1)"
+cache_line="$(grep '^Fork cache: ' "${work}/fork.log" | tail -n 1 || true)"
 echo "${cache_line}"
 case "${cache_line}" in *read-write*) ;; *) die "the fork did not mount its cache folder read-write." ;; esac
 cache_dir="${cache_line#Fork cache: }"
 cache_dir="${cache_dir%% (*}"
+# Anvil runs as the image's user (uid 1000), which may not own the host folder (a Linux host user
+# with another uid): check it can write there now, not after the long fetch.
+cache_in="${cache_line#*, at }"
+cache_in="${cache_in%% in the container*}"
+docker exec "zkevm-shadow-fork-${port}" sh -c 'touch "$1/.write-test" && rm -f "$1/.write-test"' sh "${cache_in}" 2>/dev/null \
+    || die "Anvil (container user $(docker exec "zkevm-shadow-fork-${port}" id -u 2>/dev/null || echo '?')) cannot write to ${cache_dir}: make that folder writable for it (e.g. chmod o+w, or chown to that uid)."
 
 # One file per batch; each becomes one JSON-RPC batch of eth_getBalance calls (answer: <batch>.out).
 mkdir "${work}/batches"

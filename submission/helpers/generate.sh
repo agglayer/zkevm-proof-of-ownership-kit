@@ -225,15 +225,16 @@ cache_shown=""
 until rpc_answers; do
     # setup/fork.sh logs which fork cache it mounted. A state to load (LOAD_STATE) without a warm
     # cache is fetched account by account from the RPC: say so before the long wait.
-    if [ -z "${cache_shown}" ] && grep -q '^Fork cache: ' "${FORK_LOG}" 2>/dev/null; then
+    if [ -z "${cache_shown}" ] && grep -qE '^(Fork cache: |Warning: could not read eth_chainId)' "${FORK_LOG}" 2>/dev/null; then
         cache_shown=1
-        grep '^Fork cache: ' "${FORK_LOG}" | tail -n 1
-        if [ -n "${LOAD_STATE:-}" ] && grep -q '^Fork cache: none' "${FORK_LOG}"; then
+        grep -E '^(Fork cache: |Warning: could not read eth_chainId)' "${FORK_LOG}" | tail -n 1
+        if [ -n "${LOAD_STATE:-}" ] && grep -qE '^(Fork cache: none|Warning: could not read eth_chainId)' "${FORK_LOG}"; then
             echo "WARNING: no fork cache, so Anvil fetches every account of ${LOAD_STATE##*/} from the RPC (3 requests"
             echo "         each, ~12 accounts/s on the zkEVM RPC): a state with hundreds of thousands of accounts"
             echo "         takes hours, and this script gives up after 300 s. Fill the cache once with"
-            echo "         setup/warm-cache.sh ${LOAD_STATE} (it reuses it for every later state that"
-            echo "         has the same accounts), then run this again."
+            echo "         setup/warm-cache.sh <anvil-state.json> (the decompressed metafiles/anvil-state.json"
+            echo "         of the latest archived run; every later state with the same accounts reuses"
+            echo "         it), then run this again."
         fi
     fi
     fork_wait=$((fork_wait + 1))
@@ -490,11 +491,20 @@ if [ -n "${STATE_OUT:-}" ]; then
     # Keep only the state: the accounts, plus the head block (without its transactions) so the
     # fork that loads it continues from the same block number. The blocks, transactions, receipts
     # and per-block historical states of this run and of every earlier one are dropped: they are
-    # not needed to continue from this state, and they would grow with every case.
-    jq -c '.block.number as $head
-        | .blocks = ([(.blocks // [])[] | select(.header.number == $head) | .transactions = [] | .ommers = []] | .[-1:])
+    # not needed to continue from this state, and they would grow with every case. jq holds the
+    # whole dump in memory: several times its size in RAM for the zkEVM state (~700k accounts).
+    # Block numbers are compared as numbers, whatever their JSON form (number or hex string), and
+    # the crop must keep exactly the head block: without it the next fork would continue from the
+    # fork block's number and hash.
+    # shellcheck disable=SC2016
+    num_def='def num: tostring | if startswith("0x") then ltrimstr("0x") | ascii_downcase | explode
+        | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end)) else tonumber end;'
+    jq -c "${num_def}"' (.block.number | num) as $head
+        | .blocks = ([(.blocks // [])[] | select((.header.number | num) == $head) | .transactions = [] | .ommers = []] | .[-1:])
         | .transactions = []
         | .historical_states = null' "${STATE_OUT}" >"${STATE_OUT}.tmp" || die "could not crop the dumped state (${STATE_OUT})."
+    jq -e "${num_def}"' (.blocks | length) == 1 and (.blocks[0].header.number | num) == (.block.number | num)' \
+        "${STATE_OUT}.tmp" >/dev/null || die "the cropped state (${STATE_OUT}.tmp) has no head block: compare .block.number with .blocks[].header.number in the dump."
     mv "${STATE_OUT}.tmp" "${STATE_OUT}"
     echo "Wrote the fork's state after move.sh to ${STATE_OUT} (accounts and head block only)"
 fi

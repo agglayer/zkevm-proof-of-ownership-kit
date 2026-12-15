@@ -34,7 +34,8 @@
 #                anvil --dump-state / anvil_dumpState) loaded on top of the fork, e.g. the state
 #                after the recoveries already processed. Submitters do not set it.
 #   FORK_CACHE   Polygon side: Anvil's fork cache file for this fork (default:
-#                ~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json, if it exists). It is
+#                ~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json, if it exists; with
+#                FORK_CACHE_WRITE its file name must be storage.json). It is
 #                mounted read-only into the container. Loading a LOAD_STATE makes Anvil fetch every
 #                account of it from the RPC (3 requests each) unless it is in this cache, so a large
 #                state (the zkEVM exit state has ~700k accounts) only loads in seconds with a warm
@@ -107,7 +108,7 @@ if [ "${fork_block}" -ne "${halt_block}" ]; then
 fi
 
 echo "Fetching latest block from ${L2_RPC_URL} ..."
-hex_block="$(curl -sS -X POST "${L2_RPC_URL}" \
+hex_block="$(curl -sS -m 30 -X POST "${L2_RPC_URL}" \
     -H 'Content-Type: application/json' \
     --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' | jq -r '.result')"
 
@@ -138,15 +139,21 @@ if [ -n "${LOAD_STATE:-}" ]; then
 fi
 
 # Anvil's fork cache (see FORK_CACHE above), at the path Anvil reads it from inside the container.
-hex_chain="$(curl -sS -X POST "${L2_RPC_URL}" -H 'Content-Type: application/json' \
+hex_chain="$(curl -sS -m 30 -X POST "${L2_RPC_URL}" -H 'Content-Type: application/json' \
     --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' | jq -r '.result')"
 if [[ "${hex_chain}" =~ ^0x[0-9a-fA-F]{1,16}$ ]]; then
     chain_id="$((16#${hex_chain#0x}))"
     cache_in="/home/foundry/.foundry/cache/rpc/${chain_id}/${fork_block}"
     cache_file="${FORK_CACHE:-${HOME}/.foundry/cache/rpc/${chain_id}/${fork_block}/storage.json}"
     if [ "${FORK_CACHE_WRITE:-0}" = "1" ]; then
+        # Only the folder is mounted and Anvil always writes storage.json in it: another file name
+        # would be filled here but never found by the read-only branch below.
+        if [ "$(basename "${cache_file}")" != "storage.json" ]; then
+            echo "Error: FORK_CACHE must name a file called storage.json when warming the cache (got ${cache_file})." >&2
+            exit 1
+        fi
         mkdir -p "$(dirname "${cache_file}")"
-        echo "Fork cache: $(dirname "${cache_file}") (read-write: Anvil writes storage.json there when it stops)"
+        echo "Fork cache: $(dirname "${cache_file}") (read-write, at ${cache_in} in the container: Anvil writes storage.json there when it stops)"
         mount_args+=(-v "$(cd "$(dirname "${cache_file}")" && pwd):${cache_in}")
     elif [ -s "${cache_file}" ]; then
         echo "Fork cache: ${cache_file} (read-only)"
