@@ -830,7 +830,7 @@ stop_test_fork() {
     wait "${fork_pid}" 2>/dev/null || true
     fork_pid=""
 }
-archive_run() { # <height>: dump the running fork into ${ARCHIVE}/<height>/metafiles/
+archive_run() { # <height> [manifest version]: dump the running fork into ${ARCHIVE}/<height>/metafiles/
     local dir hex
     dir="${ARCHIVE}/$(printf '%010d' "$1")"
     mkdir -p "${dir}/metafiles"
@@ -839,9 +839,11 @@ archive_run() { # <height>: dump the running fork into ${ARCHIVE}/<height>/metaf
     zstd -q -f "${WORKDIR}/state.json" -o "${dir}/metafiles/anvil-state.json.zst"
     jq -n --arg sha "$(sha256_file "${WORKDIR}/state.json")" --argjson size "$(wc -c <"${WORKDIR}/state.json" | tr -d ' ')" \
         --argjson osize "$(wc -c <"${dir}/metafiles/anvil-state.json.zst" | tr -d ' ')" --argjson h "$1" \
-        '{version: 1, compression: "zstd", info: {tool: "exit_certificate", height: ($h | tostring)},
+        --argjson v "${2:-1}" \
+        '{version: $v, compression: "zstd", info: {tool: "exit_certificate", height: ($h | tostring)},
           files: [{path: "metafiles/anvil-state.json", size: $size, sha256: $sha,
-          object: "metafiles/anvil-state.json.zst", objectSize: $osize, objectCrc32c: 0}]}' >"${dir}/archive-manifest.json"
+          object: "metafiles/anvil-state.json.zst", objectSize: $osize, objectCrc32c: 0}]}
+        | if $v == 2 then . + {dataVersion: 1, parameters: {}} else . end' >"${dir}/archive-manifest.json"
 }
 sha256_file() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | awk '{print $1}'; }
 deposit_count() { cast call "${BRIDGE}" "depositCount()(uint32)" --rpc-url "${RPC_URL}"; }
@@ -853,7 +855,7 @@ for _ in 1 2; do
         --rpc-url "${RPC_URL}" >/dev/null
 done
 [ "$(deposit_count)" = "$((D0 + 2))" ] || fail "the extra deposits did not land on the archive fork"
-archive_run 2
+archive_run 2 2   # manifest version 2, as aggkit v0.12.0-rc8 writes it
 mkdir -p "${ARCHIVE}/notes"   # not a height: ignored
 stop_test_fork
 

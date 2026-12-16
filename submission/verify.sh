@@ -289,8 +289,10 @@ else
     entry_key="${STATE_FILE}"
 fi
 if [ -n "${height}" ]; then
-    jq -e '.version == 1 and .compression == "zstd" and (.files | type) == "array"' "${manifest}" >/dev/null 2>&1 \
-        || die "unexpected archive-manifest.json in ${run_base} (expected version 1, zstd)."
+    # Manifest versions 1 and 2 (aggkit v0.12.0-rc8 and later: version 2 only adds the run's
+    # parameters) and data version 1 (absent in the first runs: 1); a newer one needs a newer kit.
+    jq -e '(.version == 1 or .version == 2) and ((.dataVersion // 1) == 1) and .compression == "zstd" and (.files | type) == "array"' "${manifest}" >/dev/null 2>&1 \
+        || die "unexpected archive-manifest.json in ${run_base} (expected version 1 or 2, data version 1, zstd): a run written by a newer exit tool needs a newer kit."
     # The manifest entry, by path (STATE_FILE) or, for --state, by object name too.
     entry="$(jq -c --arg p "${entry_key}" '[.files[] | select(.path == $p or .object == $p)] | if length == 1 then .[0] else null end' "${manifest}")"
     [ "${entry}" != "null" ] || die "the run at ${run_base} has no ${entry_key} (archive-manifest.json does not list it)."
