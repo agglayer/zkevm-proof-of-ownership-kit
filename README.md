@@ -46,6 +46,7 @@ zkevm-proof-of-ownership-kit/
 ├── README.md                          # this file
 ├── setup/
 │   ├── fork.sh                        # spins up the shadow-fork against zkEVM mainnet state
+│   ├── warm-cache.sh                  # Polygon side: fills Anvil's fork cache with a state's accounts
 │   └── .env.example                   # RPC endpoint, Anvil port, block time, image overrides
 ├── recovery-tx/
 │   ├── impersonate-and-move.template.sh   # annotated template: impersonate the relevant
@@ -308,7 +309,9 @@ signers and EOA funding as the package) and writes, to
 - `recovery-verify.json` — `recovery.json` with the `deposit_count` of each output on that state,
   plus `"metadata": {"case_hash": ...}` (the case hash the signatures cover);
 - `anvil-state-<id>.json` — the state after `move.sh`, for the next case once archived; `<id>` is
-  the first 8 bytes of the case hash (16 hex chars).
+  the first 8 bytes of the case hash (16 hex chars). Only the state is kept: the accounts and the
+  head block, without the blocks, transactions, receipts and historical states of this run and the
+  earlier ones (they are not needed to continue, and would grow with every case).
 
 The very first submission has no previous state: with an empty network folder, pass
 `--no-previous-state` (refused if it holds anything). `verify.sh` uploads nothing: both files are
@@ -319,6 +322,21 @@ on, or one that died) stops `verify.sh`; `--skip-incomplete-runs` steps over it 
 complete run.
 
 It needs `gcloud` (read access to the bucket), `zstd`, `xxd`, `gzip` and `perl`. Exit codes as `verify-submission.sh`.
+
+**Warm the fork cache first, once per machine.** When Anvil loads a state on top of the fork, it
+fetches every account of it from the RPC (3 requests per account, ~12 accounts/s on the zkEVM RPC)
+unless the account is in its fork cache, `~/.foundry/cache/rpc/1101/33391890/storage.json`. The
+zkEVM state has ~700k accounts: ~16 h without the cache (`generate.sh` gives up after 300 s and
+prints a warning), ~20 s with it. Fill it with the state you are about to load (the decompressed
+`metafiles/anvil-state.json` of the latest run):
+
+```bash
+./setup/warm-cache.sh <anvil-state.json>   # ~30 min for ~700k accounts
+```
+
+It needs no other state afterwards: a later state only adds the accounts of its cases, which load in
+seconds. `setup/fork.sh` mounts the cache read-only on every run (`FORK_CACHE` overrides its path),
+because Anvil, when it stops, replaces the cache with only what that run fetched.
 
 ### Running the shadow-fork by hand (optional)
 
@@ -333,7 +351,9 @@ source .env
 
 `fork.sh` pins the fork to the network's halt block and refuses to start if that block
 doesn't match the RPC's current latest block — so a stale or wrong RPC endpoint fails
-loudly instead of silently forking the wrong state. Leave it running in its own terminal;
+loudly instead of silently forking the wrong state. It auto-mines (`BLOCK_TIME=0`, the default):
+each transaction is mined at once, in its own block, and no empty block is mined (Anvil keeps a full
+copy of the state per block, so interval mining, `BLOCK_TIME=<seconds>`, only costs memory). Leave it running in its own terminal;
 it's the node `recovery-tx/run.sh` connects to.
 
 **Stop it before running `prepare-submission.sh` or `verify-submission.sh`**: they start their

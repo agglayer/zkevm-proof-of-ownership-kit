@@ -74,7 +74,13 @@ plain and step-by-step.
 ## Repository Structure
 
 - `setup/` — `fork.sh` starts the Anvil shadow-fork pinned to the halt block; `.env.example` holds
-  the optional overrides (`L2_RPC_URL`, `ANVIL_PORT`, `BLOCK_TIME`, `ANVIL_IMAGE`, `FORK_LOG`, test-only `FORK_BLOCK`). `fork.sh`
+  the optional overrides (`L2_RPC_URL`, `ANVIL_PORT`, `BLOCK_TIME`, `ANVIL_IMAGE`, `FORK_LOG`, test-only `FORK_BLOCK`).
+  `BLOCK_TIME=0` (default) is auto-mine: one block per tx, no empty blocks (Anvil keeps a full state
+  copy per block, ~0.4 GB each with the zkEVM state loaded). `fork.sh` mounts Anvil's fork cache
+  (`~/.foundry/cache/rpc/<chain id>/<fork block>/storage.json`, `FORK_CACHE`) read-only, because Anvil
+  replaces it on exit with only what that run fetched; `warm-cache.sh <state>` (Polygon side) fills
+  it with every account of a state dump (mounted read-write via `FORK_CACHE_WRITE=1`), without which
+  loading the ~700k-account zkEVM state takes hours (`generate.sh` warns when a `LOAD_STATE` has no cache). `fork.sh`
   also saves its full output to `setup/fork.log`, unmasked: a submission must fork from the official RPC `https://zkevm-rpc.com/`, and `helpers/generate.sh` refuses another `L2_RPC_URL` or a `FORK_BLOCK` unless `--allow-test-fork` (the package is then marked `test_fork`), so the log has no API key.
 - `recovery-tx/` — `impersonate-and-move.template.sh` (annotated template), `run.sh` (runs a
   case's `move.sh` against the fork, inside a sandbox container), `build-recovery.sh` (builds
@@ -147,7 +153,8 @@ plain and step-by-step.
   `DEPOSIT_COUNTS_OUT` → `build-recovery.sh`; its senders, signers and `eoa_funding` must equal the
   package's manifest) and writes `recovery-verify.json` (recovery.json +
   per-output `deposit_count` + top-level `metadata.case_hash`) and the new `anvil-state-<first 8 bytes
-  of the case hash>.json`. It uploads nothing: the exit tool archives both with the delta
+  of the case hash>.json` (`generate.sh` crops the dump to the accounts and the head block: no blocks,
+  transactions or historical states). It uploads nothing: the exit tool archives both with the delta
   certificate's run (`--step upload`, `options.archiveMetaFiles`). `generate.sh` prints how long
   the fork took to come up. `SUBMIT.md` says what the stakeholder sends back to Polygon (the `.tgz`, plus the email) and what is in it.
 - `test/e2e/` — end-to-end tests, run by `.github/workflows/e2e.yml`: `run.sh` (geth `--dev` in

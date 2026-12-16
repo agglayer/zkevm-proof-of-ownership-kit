@@ -140,7 +140,7 @@ mkdir -p "${case_dir}/keystore"
 cast wallet import owner --private-key "${OWNER_TEST_KEY}" --unsafe-password pw --keystore-dir "${case_dir}/keystore" >/dev/null
 cat >"${case_dir}/env.sh" <<ENV
 # source cases/${case_id}/env.sh   (public test keys only; keystore password: pw)
-export GETH_PORT=${GETH_PORT} L2_RPC_URL=${GETH_URL} FORK_BLOCK=${STABLE_BLOCK} ANVIL_PORT=${ANVIL_PORT} BLOCK_TIME=1
+export GETH_PORT=${GETH_PORT} L2_RPC_URL=${GETH_URL} FORK_BLOCK=${STABLE_BLOCK} ANVIL_PORT=${ANVIL_PORT}
 export RPC_URL=http://127.0.0.1:${ANVIL_PORT} ETH_RPC_URL=http://127.0.0.1:${ANVIL_PORT}
 export BRIDGE_ADDRESS=${BRIDGE} NONCE=${NONCE} VAULT=${VAULT} OWNER=${OWNER} DEST=${DEST}
 ENV

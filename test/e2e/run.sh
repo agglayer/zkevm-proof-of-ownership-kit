@@ -205,7 +205,7 @@ echo "  STABLE_BLOCK=${STABLE_BLOCK}"
 # ---------------------------------------------------------------- 4. fork
 step "4. Start setup/fork.sh at block ${STABLE_BLOCK}"
 L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" \
-    FORK_LOG="${FORK_LOG}" BLOCK_TIME=1 "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
+    FORK_LOG="${FORK_LOG}" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
 fork_pid=$!
 RPC_URL="http://127.0.0.1:${ANVIL_PORT}"
 if ! wait_rpc "${RPC_URL}" 120; then
@@ -394,7 +394,7 @@ fork_pid=""
 OUT_DIR="${WORKDIR}/out"
 # The scripts start the fork themselves with setup/fork.sh: tell it to fork the geth chain.
 fork_env() { # BRIDGE_ADDRESS (the mock) is exported above
-    L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" BLOCK_TIME=1 \
+    L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" \
         RPC_URL="${RPC_URL}" FORK_LOG="${FORK_LOG}" "$@"
 }
 pkg() { # <case dir> [extra args] — non-interactive (no TTY)
@@ -820,7 +820,7 @@ step "10. submission/verify.sh: apply the package on the latest archived state"
 ARCHIVE_BASE="${WORKDIR}/archive"
 ARCHIVE="${ARCHIVE_BASE}/1"
 start_test_fork() { # [env...]: a fork of the geth chain on ANVIL_PORT, in the background
-    env "$@" L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" BLOCK_TIME=1 \
+    env "$@" L2_RPC_URL="${GETH_URL}" ANVIL_PORT="${ANVIL_PORT}" FORK_BLOCK="${STABLE_BLOCK}" \
         FORK_LOG="${WORKDIR}/fork-archive.log" "${repo_root}/setup/fork.sh" >/dev/null 2>&1 &
     fork_pid=$!
     wait_rpc "${RPC_URL}" 120 || { tail -n 30 "${WORKDIR}/fork-archive.log" >&2; fail "test fork did not come up"; }
